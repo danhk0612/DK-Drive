@@ -1,6 +1,6 @@
 # DK-Drive Windows 배포판 사용 안내
 
-현재 버전은 0.9.2, 제작자는 참빛바다다. EXE 파일 버전은 0.9.2.0이다.
+현재 버전은 0.9.3, 제작자는 참빛바다다. EXE 파일 버전은 0.9.3.0이다.
 정식 1.0 전 검증 단계이며 잔여 실환경 검증이 남아 있다.
 
 ## 설치와 실행
@@ -55,7 +55,7 @@ WinFsp는 다른 프로그램도 사용할 수 있으므로 DK-Drive 제거와 �
 다운로드한 파일 옆 `.sha256` 파일의 값과 다음 출력의 Hash를 비교한다.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath '.\DK-Drive-0.9.2-windows-amd64-setup.exe'
+Get-FileHash -Algorithm SHA256 -LiteralPath '.\DK-Drive-0.9.3-windows-amd64-setup.exe'
 ```
 
 압축을 푼 후 dkdrive.exe의 SHA-256을 SHA256SUMS.txt와 비교할 수도 있다.

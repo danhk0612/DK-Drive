@@ -38,6 +38,7 @@ func TestInspectUsesSizeAndTime(t *testing.T) {
 	store, item := recoveryFixture(t, []byte("preserved"))
 	backend := newMemoryBackend()
 	backend.entries["same.txt"] = memoryObject{data: []byte("preserved"), modTime: item.Metadata.UpdatedAt.Add(time.Second)}
+	backend.entries["same-metadata.txt"] = memoryObject{data: []byte("different"), modTime: item.Metadata.UpdatedAt}
 	backend.entries["different-time.txt"] = memoryObject{data: []byte("preserved"), modTime: item.Metadata.UpdatedAt.Add(3 * time.Second)}
 	backend.entries["different-size.txt"] = memoryObject{data: []byte("short"), modTime: item.Metadata.UpdatedAt}
 	backend.entries["missing-time.txt"] = memoryObject{data: []byte("preserved")}
@@ -48,6 +49,7 @@ func TestInspectUsesSizeAndTime(t *testing.T) {
 	}{
 		{"missing.txt", RemoteMissing},
 		{"same.txt", RemoteSame},
+		{"same-metadata.txt", RemoteConflict},
 		{"different-time.txt", RemoteConflict},
 		{"different-size.txt", RemoteConflict},
 		{"missing-time.txt", RemoteConflict},
@@ -171,8 +173,14 @@ func (backend *memoryBackend) OpenWrite(_ context.Context, name string, _ vfs.Wr
 }
 
 func (backend *memoryBackend) ReadDir(context.Context, string) ([]vfs.Entry, error) { return nil, nil }
-func (backend *memoryBackend) OpenRead(context.Context, string) (io.ReadCloser, error) {
-	return nil, fs.ErrNotExist
+func (backend *memoryBackend) OpenRead(_ context.Context, name string) (io.ReadCloser, error) {
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	object, ok := backend.entries[name]
+	if !ok {
+		return nil, fs.ErrNotExist
+	}
+	return io.NopCloser(bytes.NewReader(object.data)), nil
 }
 func (backend *memoryBackend) Mkdir(context.Context, string) error                 { return nil }
 func (backend *memoryBackend) Remove(context.Context, string, bool) error          { return nil }

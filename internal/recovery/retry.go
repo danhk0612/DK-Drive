@@ -1,7 +1,9 @@
 package recovery
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -49,16 +51,13 @@ func cleanAbsolute(value string) string {
 	return path.Clean("/" + strings.TrimPrefix(value, "/"))
 }
 
-// Inspect compares size and modification time. Missing or imprecise timestamps
-// are treated as a conflict rather than permission to overwrite.
+// Inspect only accepts matching metadata after verifying both file contents.
 func Inspect(ctx context.Context, store *localcache.Store, item localcache.RecoveryItem, backend vfs.Backend, remotePath string) (RemoteState, vfs.Entry, error) {
 	file, localInfo, err := store.OpenRecovery(item)
 	if err != nil {
 		return RemoteConflict, vfs.Entry{}, err
 	}
-	if err := file.Close(); err != nil {
-		return RemoteConflict, vfs.Entry{}, fmt.Errorf("재시도할 캐시 파일 닫기 실패: %w", err)
-	}
+	defer file.Close()
 	entry, err := backend.Stat(ctx, remotePath)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, os.ErrNotExist) {
 		return RemoteMissing, vfs.Entry{}, nil
@@ -73,7 +72,24 @@ func Inspect(ctx context.Context, store *localcache.Store, item localcache.Recov
 	if localTime.IsZero() {
 		localTime = localInfo.ModTime()
 	}
-	if entry.Size == localInfo.Size() && !localTime.IsZero() && !entry.ModTime.IsZero() && withinTolerance(localTime, entry.ModTime) {
+	if entry.Size != localInfo.Size() || localTime.IsZero() || entry.ModTime.IsZero() || !withinTolerance(localTime, entry.ModTime) {
+		return RemoteConflict, entry, nil
+	}
+	remote, err := backend.OpenRead(ctx, remotePath)
+	if err != nil {
+		return RemoteConflict, entry, fmt.Errorf("원격 파일 내용 확인 실패: %w", err)
+	}
+	remoteHash := sha256.New()
+	remoteBytes, readErr := io.Copy(remoteHash, remote)
+	if err := errors.Join(readErr, remote.Close()); err != nil {
+		return RemoteConflict, entry, fmt.Errorf("원격 파일 내용 확인 실패: %w", err)
+	}
+	localHash := sha256.New()
+	localBytes, err := io.Copy(localHash, file)
+	if err != nil {
+		return RemoteConflict, entry, fmt.Errorf("보존 캐시 내용 확인 실패: %w", err)
+	}
+	if remoteBytes == entry.Size && localBytes == entry.Size && bytes.Equal(remoteHash.Sum(nil), localHash.Sum(nil)) {
 		return RemoteSame, entry, nil
 	}
 	return RemoteConflict, entry, nil

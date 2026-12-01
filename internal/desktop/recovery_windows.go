@@ -428,7 +428,7 @@ func (dialog *recoveryDialog) finishRetry(result recoveryRetryResult) {
 	case result.uploaded:
 		dialog.offerDeleteAfterRetry(item, "원격 전송과 결과 크기 확인을 완료했습니다.")
 	case result.state == remoterecovery.RemoteSame:
-		dialog.offerDeleteAfterRetry(item, "원격 파일의 크기와 수정 시각이 같아 업로드를 생략했습니다.")
+		dialog.offerDeleteAfterRetry(item, "원격 파일과 보존 캐시의 내용이 일치하여 업로드를 생략했습니다.")
 	case result.state == remoterecovery.RemoteConflict:
 		alternate := remoterecovery.AlternatePath(result.target, time.Now())
 		message := "원격 파일이 보존 캐시와 다릅니다.\n\n원격 크기: " + formatByteSize(result.entry.Size) +

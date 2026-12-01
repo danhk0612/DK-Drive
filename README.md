@@ -3,14 +3,14 @@
 **DK-Drive (Direct Konnect Drive)**는 SFTP, WebDAV, FTP/FTPS 원격 저장소를
 Windows 탐색기에서 일반 드라이브처럼 사용할 수 있게 연결하는 프로그램입니다.
 
-현재 버전은 **0.9.2**, 제작자는 **참빛바다**입니다. Windows 10/11 64비트를
+현재 버전은 **0.9.3**, 제작자는 **참빛바다**입니다. Windows 10/11 64비트를
 지원하며, 정식 1.0 전 공개 검증 버전입니다.
 
 ## 다운로드와 설치
 
 - [최신 릴리스 다운로드](https://github.com/danhk0612/DK-Drive/releases/latest)
-- 일반 사용자는 `DK-Drive-0.9.2-windows-amd64-setup.exe`를 권장합니다.
-- 설치 없이 사용하려면 `DK-Drive-0.9.2-windows-amd64.zip`을 내려받아 전체 압축을 풉니다.
+- 일반 사용자는 `DK-Drive-0.9.3-windows-amd64-setup.exe`를 권장합니다.
+- 설치 없이 사용하려면 `DK-Drive-0.9.3-windows-amd64.zip`을 내려받아 전체 압축을 풉니다.
 
 설치형 EXE에는 공식 WinFsp 설치 파일이 포함되어 있습니다. WinFsp가 없는 PC에서는
 설치 중 관리자 승인을 받아 함께 설치하며, 이미 설치되어 있으면 이 과정을 건너뜁니다.

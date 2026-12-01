@@ -121,7 +121,7 @@ jobs:
 
   publish:
     # Publication requires the explicitly authorized release marker on main.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release v0.9.2]')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release v0.9.3]')
     needs: windows
     runs-on: ubuntu-latest
     permissions:
@@ -140,21 +140,21 @@ jobs:
           set -euo pipefail
           python3 - <<'PYCODE'
           import hashlib, json, os, pathlib, zipfile
-          archive = pathlib.Path('dist/DK-Drive-0.9.2-windows-amd64.zip')
+          archive = pathlib.Path('dist/DK-Drive-0.9.3-windows-amd64.zip')
           expected = pathlib.Path(str(archive) + '.sha256').read_text().split()[0]
           assert hashlib.sha256(archive.read_bytes()).hexdigest() == expected
           with zipfile.ZipFile(archive) as z:
               info = json.loads(z.read('build-info.json').decode('utf-8-sig'))
-              assert info['version'] == '0.9.2' and not info['modified']
+              assert info['version'] == '0.9.3' and not info['modified']
               assert info['commit'] == os.environ['GITHUB_SHA']
               runtime = json.loads(pathlib.Path('internal/prerequisite/winfsp.json').read_text())
               assert hashlib.sha256(z.read(runtime['file'])).hexdigest() == runtime['sha256']
               assert 'licenses/WinFsp-License.txt' in z.namelist()
               expected_exe = z.read('SHA256SUMS.txt').decode().split()[0]
               assert hashlib.sha256(z.read('dkdrive.exe')).hexdigest() == expected_exe
-          setup = pathlib.Path('dist/DK-Drive-0.9.2-windows-amd64-setup.exe')
+          setup = pathlib.Path('dist/DK-Drive-0.9.3-windows-amd64-setup.exe')
           expected_setup = pathlib.Path(str(setup) + '.sha256').read_text().split()[0]
           assert hashlib.sha256(setup.read_bytes()).hexdigest() == expected_setup
           PYCODE
-          gh release create v0.9.2 dist/*.zip dist/*.zip.sha256 dist/*-setup.exe dist/*-setup.exe.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'DK-Drive 0.9.2' --notes-file docs/releases/v0.9.2.md --draft
-          gh release edit v0.9.2 --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release create v0.9.3 dist/*.zip dist/*.zip.sha256 dist/*-setup.exe dist/*-setup.exe.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'DK-Drive 0.9.3' --notes-file docs/releases/v0.9.3.md --draft
+          gh release edit v0.9.3 --repo "$GITHUB_REPOSITORY" --draft=false --latest
