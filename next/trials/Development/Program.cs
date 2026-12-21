@@ -244,7 +244,7 @@ static void CheckRefresh(string stage, string history, string reads, Receipts re
     Console.WriteLine($"PASS memory and disk read callbacks preserve open handles across {cycles * sizes.Length} changes");
 }
 
-static void CheckRemovedFolders(int changes)
+static void CheckRemovedFolders(int changes, bool reuse = false, bool interrupt = false)
 {
     var root = Directory.CreateTempSubdirectory("dk-folders-");
     try
@@ -253,9 +253,11 @@ static void CheckRemovedFolders(int changes)
         string stage = Area("stage"), reads = Area("reads");
         var profile = new Profile { Drive = "U:", Host = "test.invalid", User = "test" };
         int version = 0;
-        string Folder() => "folder-" + version;
+        bool offline = false;
+        string Folder() => "folder-" + (reuse ? version % 2 : version);
         Entry[] List(string dir) => dir switch
         {
+            _ when offline => throw new IOException("listing interrupted"),
             "" => [new Entry(Folder(), true, 0)],
             _ when dir == Folder() => [new Entry("sub", true, 0)],
             _ when dir == Folder() + @"\sub" => [new Entry("item", false, 65537)],
@@ -281,19 +283,28 @@ static void CheckRemovedFolders(int changes)
             try
             {
                 version++;
+                if (interrupt)
+                {
+                    offline = true;
+                    fs.RefreshListing();
+                    Check(fs.Open(name, 0, 1, out _, out _, out _, out _) < 0 && fs.Offline,
+                        "offline listing exposed a stale path");
+                    offline = false;
+                }
                 fs.RefreshListing();
                 Check(fs.Open(name, 0, 1, out _, out _, out _, out _) < 0, "removed file reopened");
                 Check(((FileStream)handle).ReadByte() == (byte)i, "removed folder invalidated an open read");
             }
             finally { fs.Close(node, handle); }
             Check(!Directory.EnumerateFiles(reads).Any(), "removed folder retained a closed read");
+            Check(fs.OriginCount == 0, "removed path retained in the live baseline map");
             if (changes > 1)
             {
                 if (i == 49 || (i + 1) % 500 == 0)
                 {
                     long managed = GC.GetTotalMemory(true);
                     process.Refresh();
-                    Console.WriteLine($"folders={i + 1} elapsed={timer.Elapsed.TotalSeconds:F1}s " +
+                    Console.WriteLine($"folders={i + 1} reuse={reuse} origins={fs.OriginCount} elapsed={timer.Elapsed.TotalSeconds:F1}s " +
                         $"cpu={(process.TotalProcessorTime - cpu).TotalSeconds:F2}s handles={process.HandleCount} " +
                         $"managed={managed} private={process.PrivateMemorySize64}");
                 }
@@ -302,14 +313,138 @@ static void CheckRemovedFolders(int changes)
         }
         fs.ReleaseReads();
         Check(!Directory.EnumerateFiles(stage).Any(), "remote read created an edit");
-        Console.WriteLine($"PASS {changes} removed folders release closed reads and preserve active handles");
+        Console.WriteLine($"PASS {changes} removed folders release closed reads and preserve active handles, offline={interrupt}");
     }
     finally { root.Delete(true); }
 }
 
-if (args is ["--soak"])
+static void CheckOriginHistory()
 {
-    CheckRemovedFolders(2000);
+    var temp = Directory.CreateTempSubdirectory("dk-origin-");
+    try
+    {
+        var profile = new Profile { Drive = "U:", Host = "test.invalid", User = "test" };
+        var plan = new MountPlan("", temp.FullName, "");
+        var state = plan.CachePath(profile);
+        string Area(string name) => Directory.CreateDirectory(Path.Combine(state, name)).FullName;
+        string[] files = ["steady", "returned", "changed"];
+        int pass = 0;
+        var fs = new PcDrive.EditVolume(Area("stage"), Area("history"), new Receipts(state, profile.Id),
+            _ => files.Where(name => pass != 1 || name != "returned")
+                .Select(name => new Entry(name, false, 1, 1)).ToArray(),
+            (_, _, _) => throw new InvalidOperationException("unexpected disk read"), profile)
+        {
+            ReportChanges = _ => { },
+            FetchSmall = (name, _) => [name == "changed" && pass == 1 ? (byte)52 : (byte)41]
+        };
+        fs.LoadRoot();
+        for (; pass < 4; pass++)
+        {
+            fs.RefreshListing();
+            foreach (var name in files)
+            {
+                var status = fs.Open(@"\" + name, 0, 1, out var node, out var handle, out _, out _);
+                if (name == "returned" && pass == 1) { Check(status < 0, "missing file visible"); continue; }
+                Check(status == 0, "origin open");
+                fs.Close(node, handle);
+            }
+            Check(fs.OriginCount == (pass == 0 ? 3 : 1), "ambiguous origin became trusted");
+        }
+        foreach (var name in files)
+        {
+            const string draft = @"\incoming.tmp";
+            Check(fs.Create(draft, 0, 3, 0, null, 0, out var node, out var handle, out _, out _) == 0, "new edit");
+            try
+            {
+                Check(fs.Rename(node, handle, draft, @"\" + name, true) == 0, "move edit");
+                fs.Cleanup(node, handle, @"\" + name, 0);
+            }
+            finally { fs.Close(node, handle); }
+        }
+        var items = PendingCache.ForReview(plan.WriteRoot(profile), state);
+        var expected = Convert.ToHexString(SHA256.HashData(new byte[] { 41 }));
+        Check(items.Count == files.Length && items.All(i => i.Complete && i.Receipt != null &&
+            i.Receipt.Baseline == (i.Name == "steady" ? expected : null)), "wrong receipt baseline");
+        Console.WriteLine("PASS repeated names and reverted bytes stay ambiguous, steady baseline survives");
+    }
+    finally { temp.Delete(true); }
+}
+
+static async Task CheckOverlappingReads(bool obsolete)
+{
+    var temp = Directory.CreateTempSubdirectory("dk-refresh-");
+    try
+    {
+        var profile = new Profile { DirTime = obsolete ? 120 : 0 };
+        using var enteredA = new ManualResetEventSlim();
+        using var enteredB = new ManualResetEventSlim();
+        using var finishA = new ManualResetEventSlim();
+        using var finishB = new ManualResetEventSlim();
+        var wait = TimeSpan.FromSeconds(10);
+        int a = 0, b = 0;
+        var fs = new PcDrive.EditVolume(temp.CreateSubdirectory("stage").FullName,
+            temp.CreateSubdirectory("history").FullName, new Receipts(temp.FullName, profile.Id),
+            _ => [new Entry("a", false, 1), new Entry("b", false, 1)],
+            (_, _, _) => throw new InvalidOperationException("unexpected disk read"), profile)
+        {
+            ReportChanges = _ => { },
+            FetchSmall = (name, _) =>
+            {
+                if (name == "a")
+                {
+                    Interlocked.Increment(ref a);
+                    enteredA.Set();
+                    Check(finishA.Wait(wait), "stalled old read");
+                    if (obsolete) throw new OperationCanceledException();
+                    return [11];
+                }
+                Interlocked.Increment(ref b);
+                enteredB.Set();
+                Check(finishB.Wait(wait), "stalled new read");
+                return [22];
+            }
+        };
+        fs.LoadRoot();
+        int Open(string name)
+        {
+            int status = fs.Open(@"\" + name, 0, 1, out var node, out var handle, out _, out _);
+            if (status < 0) return status;
+            try { return ((byte[])handle).Single(); }
+            finally { fs.Close(node, handle); }
+        }
+        var first = Task.Run(() => Open("a"));
+        Task<int> second = null;
+        try
+        {
+            Check(enteredA.Wait(wait), "first open missing");
+            if (obsolete) fs.RefreshListing();
+            second = Task.Run(() => Open("b"));
+            Check(enteredB.Wait(wait), "second open missing");
+            finishA.Set();
+            int result = await first.WaitAsync(wait);
+            Check(obsolete ? result < 0 : result == 11, "first open status");
+        }
+        finally { finishA.Set(); finishB.Set(); }
+        Check(await second.WaitAsync(wait) == 22 && a == 1 && b == 1,
+            $"overlap caused redundant transfers: obsolete={obsolete}, a={a}, b={b}");
+        if (!obsolete)
+            Check(Open("b") == 22 && b == 2, "zero directory lifetime ignored after reads finished");
+        Console.WriteLine($"PASS overlapping readers survive {(obsolete ? "old cancellation" : "timer expiry")}");
+    }
+    finally { temp.Delete(true); }
+}
+
+if (args.Length != 0 && args[0] is "--soak" or "--soak-reuse")
+{
+    int changes = 2000;
+    if (args.Length > 2 || args.Length == 2 && (!int.TryParse(args[1], out changes) || changes < 1))
+        throw new ArgumentException("Expected a positive folder count");
+    CheckRemovedFolders(changes, reuse: args[0] == "--soak-reuse");
+    return;
+}
+if (args is ["--verify-queue"])
+{
+    await QueuedReadChecks.Run();
     return;
 }
 if (args is ["--verify-transfer"])
@@ -317,7 +452,11 @@ if (args is ["--verify-transfer"])
     await TransferChecks.Run();
     return;
 }
+CheckRemovedFolders(1, interrupt: true);
 CheckRemovedFolders(1);
+CheckOriginHistory();
+await CheckOverlappingReads(true);
+await CheckOverlappingReads(false);
 foreach (string mode in new[] { "locked", "rejected", "renamed", "shared-close", "replace", "writer-replace", "cleanup", "close" })
     CheckInterruptedSave(mode);
 var root = Directory.CreateTempSubdirectory("dk-development-");

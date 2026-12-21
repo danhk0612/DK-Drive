@@ -161,7 +161,9 @@ sealed class PcDrive : IDisposable
         {
             CacheLimit = (long)profile.SizeGB << 30,
             ReportChanges = QueueChanges,
-            FetchSmall = (name, size) => Read(cancel => reader.FetchSmall(name, size, remote, control, controlToken, cancel))
+            ReadToken = CurrentReadToken,
+            FetchInSession = (name, size, token) => Read(token,
+                cancel => reader.FetchSmall(name, size, remote, control, controlToken, cancel))
         };
         volume.CountExistingCopies(reads, Area("preview"));
         if (ResumeItems != null) volume.RestoreLocal(ResumeItems);
@@ -206,11 +208,16 @@ sealed class PcDrive : IDisposable
         using (active) active.Cancel();
     }
 
-    T Read<T>(Func<CancellationToken, T> fetch)
+    CancellationToken CurrentReadToken()
     {
-        CancellationToken cancel;
         lock (readGate)
-            cancel = readSession?.Token ?? throw new IOException("SFTP 연결 확인 대기 중");
+            return readSession?.Token ?? throw new IOException("SFTP 연결 확인 대기 중");
+    }
+
+    T Read<T>(Func<CancellationToken, T> fetch) => Read(CurrentReadToken(), fetch);
+
+    T Read<T>(CancellationToken cancel, Func<CancellationToken, T> fetch)
+    {
         try { return fetch(cancel); }
         catch (OperationCanceledException)
         {
@@ -406,16 +413,34 @@ sealed class PcDrive : IDisposable
         int opening;
         readonly SemaphoreSlim slots = new(4, 4);
         readonly Dictionary<(long, string), Lazy<byte[]>> pending = [];
+        internal Func<CancellationToken>? ReadToken { get; init; }
+        internal Func<string, long, CancellationToken, byte[]>? FetchInSession { get; init; }
+        protected override bool CanReadSmall => FetchInSession != null || base.CanReadSmall;
+
         protected override byte[] ReadSmall(string name, long size, long generation)
         {
             var key = (generation, name);
             if (!pending.TryGetValue(key, out var read))
+            {
+                // Capture before releasing gate. A queued request must never
+                // borrow a new session after a pause and reconnect.
+                var cancel = ReadToken?.Invoke() ?? default;
                 pending[key] = read = new(() =>
                 {
-                    slots.Wait();
-                    try { return FetchSmall(name, size); }
+                    slots.Wait(cancel);
+                    try
+                    {
+                        lock (gate)
+                        {
+                            cancel.ThrowIfCancellationRequested();
+                            if (stopping) throw new IOException("연결 종료 중");
+                            if (!ReadCurrent(generation)) throw new Reader.RevisionChanged();
+                        }
+                        return FetchInSession != null ? FetchInSession(name, size, cancel) : FetchSmall(name, size);
+                    }
                     finally { slots.Release(); }
                 });
+            }
             opening++;
             Monitor.Exit(gate);
             byte[] data;

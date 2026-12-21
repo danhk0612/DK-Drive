@@ -11,7 +11,8 @@ static class TransferChecks
     internal static async Task Run()
     {
         foreach (int size in new[] { 65536, 65537 })
-        foreach (string mode in new[] { "stable", "retry", "changing", "cancel", "disconnect" })
+        foreach (string mode in new[] { "stable", "retry", "changing", "cancel", "disconnect",
+            "parallel-cancel", "parallel-disconnect" })
             await Check(size, mode);
     }
 
@@ -25,31 +26,40 @@ static class TransferChecks
         var previous = new byte[size];
         var current = new byte[size];
         current[size / 2] = 77;
-        int requests = mode is "retry" or "changing" or "disconnect" ? 4 : 2;
+        bool parallel = mode.StartsWith("parallel-");
+        var peer = new byte[size == 65536 ? 65537 : 65536];
+        peer[peer.Length / 2] = 93;
+        int requests = parallel ? 6 : mode is "retry" or "changing" or "disconnect" ? 4 : 2;
+        var targets = new Dictionary<string, string>();
+        int gets = 0;
+        long sent = 0;
+        async Task Reply(TcpClient client, string name, byte[] body, bool partial = false)
+        {
+            var stream = client.GetStream();
+            using var header = new StreamReader(stream, leaveOpen: true);
+            var line = await header.ReadLineAsync(timeout.Token);
+            if (line == null || !line.StartsWith("GET /") || !line.EndsWith($"/{name} HTTP/1.1") ||
+                !targets.TryAdd(name, line) && targets[name] != line)
+                throw new IOException("request did not reopen the same object");
+            while (await header.ReadLineAsync(timeout.Token) is { Length: > 0 }) { }
+            var response = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n" +
+                "Last-Modified: Sun, 04 Oct 2026 12:13:14 GMT\r\nConnection: close\r\n\r\n");
+            await stream.WriteAsync(response, timeout.Token);
+            int count = partial ? 1 : body.Length;
+            await stream.WriteAsync(body.AsMemory(0, count), timeout.Token);
+            sent += count;
+            gets++;
+        }
+
         async Task Serve()
         {
-            string first = null;
             for (int i = 0; i < requests; i++)
             {
                 using var client = await server.AcceptTcpClientAsync(timeout.Token);
-                using var stream = client.GetStream();
-                using var header = new StreamReader(stream, leaveOpen: true);
-                var line = await header.ReadLineAsync(timeout.Token);
-                if (line == null || !line.StartsWith("GET /") || line != (first ??= line))
-                    throw new IOException("request did not reopen the same object");
-                while (await header.ReadLineAsync(timeout.Token) is { Length: > 0 }) { }
-                var response = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n" +
-                    "Last-Modified: Sun, 04 Oct 2026 12:13:14 GMT\r\nConnection: close\r\n\r\n");
-                await stream.WriteAsync(response, timeout.Token);
-                if (i == 1 && mode is "cancel" or "disconnect")
-                {
-                    await stream.WriteAsync(current.AsMemory(0, 1), timeout.Token);
-                    if (mode == "disconnect") continue;
-                    cancel.Cancel();
-                    return;
-                }
+                bool interrupt = i == 1 && mode is "cancel" or "disconnect";
                 bool stale = mode == "changing" && i % 2 == 0 || mode == "retry" && i == 0;
-                await stream.WriteAsync(stale ? previous : current, timeout.Token);
+                await Reply(client, "object", stale ? previous : current, interrupt);
+                if (interrupt && mode == "cancel") cancel.Cancel();
             }
         }
 
@@ -61,22 +71,33 @@ static class TransferChecks
             var profile = new Profile { Drive = "U:", User = "test", Host = "test.invalid" };
             string remote = $"dk{profile.Id:N}:/";
             using var reader = new Reader(port, "test") { VerifyDownloads = true };
+            CancellationToken Token(string name) => name == "peer" ? timeout.Token : cancel.Token;
             var fs = new PcDrive.EditVolume(stage, Area("history"), new Receipts(temp.FullName, profile.Id),
-                _ => [new Entry("object", false, size)], (name, length, refresh) =>
+                _ => [new Entry("object", false, size), new Entry("peer", false, peer.Length)], (name, length, refresh) =>
                 {
-                    using var linked = CancellationTokenSource.CreateLinkedTokenSource(refresh, cancel.Token);
+                    using var linked = CancellationTokenSource.CreateLinkedTokenSource(refresh, Token(name));
                     string file = Path.Combine(reads, Guid.NewGuid().ToString("N"));
                     return new Downloaded(file, reader.FetchRemote(name, file, length, remote, port, "test", linked.Token));
                 }, profile)
             {
-                FetchSmall = (name, length) => reader.FetchSmall(name, length, remote, port, "test", cancel.Token),
+                FetchSmall = (name, length) => reader.FetchSmall(name, length, remote, port, "test", Token(name)),
                 ReportChanges = _ => { },
                 CacheLimit = 1 << 20
             };
             fs.LoadRoot();
-            var serving = Serve();
-            try
+            void Verify(object node, object handle, byte[] expected)
             {
+                try
+                {
+                    var hash = handle is byte[] bytes ? SHA256.HashData(bytes) : SHA256.HashData((Stream)handle);
+                    if (!hash.SequenceEqual(SHA256.HashData(expected))) throw new IOException("stale contents");
+                }
+                finally { fs.Close(node, handle); }
+            }
+
+            async Task Single()
+            {
+                var serving = Serve();
                 int status = fs.Open(@"\object", 0, 1, out var node, out var handle, out _, out _);
                 if (mode == "disconnect")
                 {
@@ -93,13 +114,70 @@ static class TransferChecks
                 else
                 {
                     if (status != 0) throw new IOException("verified open failed");
-                    try
-                    {
-                        var hash = handle is byte[] bytes ? SHA256.HashData(bytes) : SHA256.HashData((Stream)handle);
-                        if (!hash.SequenceEqual(SHA256.HashData(current))) throw new IOException("stale contents");
-                    }
-                    finally { fs.Close(node, handle); }
+                    Verify(node, handle, current);
                 }
+            }
+
+            async Task Concurrent()
+            {
+                var oldPeer = new byte[peer.Length];
+                void ReadPeer()
+                {
+                    if (fs.Open(@"\peer", 0, 1, out var n, out var d, out _, out _) != 0)
+                        throw new IOException("independent read failed");
+                    Verify(n, d, peer);
+                }
+                async Task SendPeer(byte[] body)
+                {
+                    using var client = await server.AcceptTcpClientAsync(timeout.Token);
+                    await Reply(client, "peer", body);
+                }
+
+                var failing = Task.Run(() =>
+                {
+                    if (fs.Open(@"\object", 0, 1, out _, out var d, out _, out _) >= 0 || d != null)
+                        throw new IOException("accepted interrupted verification");
+                });
+                using (var first = await server.AcceptTcpClientAsync(timeout.Token))
+                    await Reply(first, "object", current);
+                Task one, two;
+                using (var held = await server.AcceptTcpClientAsync(timeout.Token))
+                {
+                    // Both objects are in verification when only the first fails.
+                    await Reply(held, "object", current, partial: true);
+                    one = Task.Run(ReadPeer);
+                    await SendPeer(oldPeer);
+                    using var verifying = await server.AcceptTcpClientAsync(timeout.Token);
+                    var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    two = Task.Run(() => { started.SetResult(); ReadPeer(); });
+                    await started.Task.WaitAsync(timeout.Token);
+                    if (mode == "parallel-cancel") cancel.Cancel();
+                    else held.Close();
+                    await failing.WaitAsync(timeout.Token);
+                    await Reply(verifying, "peer", oldPeer);
+                }
+                // A failed open invalidates the generation. Both callers must share
+                // one fresh pair of GETs and never see the verified but stale pair.
+                await SendPeer(peer);
+                await SendPeer(peer);
+                await Task.WhenAll(one, two).WaitAsync(timeout.Token);
+                await Task.Run(ReadPeer).WaitAsync(timeout.Token);
+                if (Directory.EnumerateFiles(reads).Count() != (peer.Length > 65536 ? 1 : 0))
+                    throw new IOException("interrupted transfer left an unexpected cache file");
+            }
+            try
+            {
+                if (parallel) await Concurrent();
+                else await Single();
+                if (gets != requests || server.Pending()) throw new IOException("unexpected GET count");
+                long expected = mode switch
+                {
+                    "cancel" => size + 1,
+                    "disconnect" => 3 * size + 1,
+                    _ when parallel => size + 1 + 4 * peer.Length,
+                    _ => requests * size
+                };
+                if (sent != expected) throw new IOException("unexpected response body volume");
             }
             finally
             {
@@ -108,7 +186,7 @@ static class TransferChecks
             }
             if (Directory.EnumerateFiles(reads).Any() || Directory.EnumerateFiles(stage).Any())
                 throw new IOException("read or edit left behind");
-            Console.WriteLine($"PASS verified transfer {mode}, size={size}, GETs={requests}");
+            Console.WriteLine($"PASS verified transfer {mode}, size={size}, GETs={gets}, bodyBytes={sent}");
         }
         finally { temp.Delete(true); }
     }

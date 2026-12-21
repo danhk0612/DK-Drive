@@ -72,8 +72,37 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     // Evicting a cache file does not end an editor session. Keep evidence of
     // which bytes were read. An ambiguous version must never permit publication.
     readonly Dictionary<string, string> original = new(StringComparer.Ordinal);
+    internal int OriginCount => original.Count;
+
+    // A session-local Bloom filter for paths whose original is no longer
+    // trustworthy. A collision can only withhold a baseline, never grant one.
+    // No bits are cleared until unmount, even when a file name is reused.
+    const int AmbiguousBits = 1 << 20;
+    System.Collections.BitArray ambiguous;
+
+    bool AmbiguousOrigin(string name, bool mark)
+    {
+        if (ambiguous == null && !mark) return false;
+        ambiguous ??= new System.Collections.BitArray(AmbiguousBits);
+        Span<byte> digest = stackalloc byte[32];
+        SHA256.HashData(MemoryMarshal.AsBytes(name.AsSpan()), digest);
+        foreach (uint value in MemoryMarshal.Cast<byte, uint>(digest))
+        {
+            int index = (int)(value & (AmbiguousBits - 1));
+            if (mark) ambiguous[index] = true;
+            else if (!ambiguous[index]) return false;
+        }
+        return true;
+    }
+
+    void InvalidateOrigin(string name)
+    {
+        AmbiguousOrigin(name, mark: true);
+        original.Remove(name);
+    }
     public int MetadataRequests { get; private set; }
     public Func<string, long, byte[]> FetchSmall { get; init; }
+    protected virtual bool CanReadSmall => FetchSmall != null;
     protected virtual byte[] ReadSmall(string name, long size, long generation) => FetchSmall(name, size);
     protected virtual bool DiskReadActive => false;
     internal Func<long> AvailableSpace { get; init; } = () => new DriveInfo(Path.GetPathRoot(stage)).AvailableFreeSpace;
@@ -288,6 +317,8 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     readonly HashSet<string> localOnly = new(StringComparer.OrdinalIgnoreCase);
     readonly HashSet<string> remote = new(StringComparer.OrdinalIgnoreCase) { "" };
     public void RequestRefresh() => Interlocked.Increment(ref requested);
+    protected bool ReadCurrent(long generation) =>
+        generation == generationId && current == Interlocked.Read(ref requested);
     public bool Offline { get; private set; }
     static bool ReadFailed(Exception e) => e is IOException or HttpRequestException or OperationCanceledException
         or System.Xml.XmlException or System.Text.Json.JsonException;
@@ -295,9 +326,9 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     void CheckRefresh()
     {
         long generation = Interlocked.Read(ref requested);
-        // A timer must not repeatedly invalidate a slower disk download.
+        // Overlapping downloads must not expire one another's listings.
         // Explicit refresh and connection changes always take precedence.
-        if (current == generation && (DiskReadActive || Environment.TickCount64 < nextCheck)) return;
+        if (current == generation && (reservedFiles != 0 || DiskReadActive || Environment.TickCount64 < nextCheck)) return;
         try
         {
             invalidate();
@@ -356,7 +387,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             int end = name.IndexOf('\\', start);
             var child = name.AsSpan(0, end < 0 ? name.Length : end);
             if (!children.TryGetValue(child, out var next) || next.Directory != (end >= 0) ||
-                !child.SequenceEqual(next.Name.AsSpan())) original[name] = null;
+                !child.SequenceEqual(next.Name.AsSpan())) InvalidateOrigin(name);
         }
     }
 
@@ -415,7 +446,9 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         {
             remote.Remove(old);
             if (keep.Contains(old)) continue;
-            if (!Offline && remote.Contains(dir) && !folders.Contains(old)) ForgetDescendants(old);
+            // An offline listing also drops the parent membership. Its cached
+            // descendants would otherwise be unreachable after reconnection.
+            if (!folders.Contains(old)) ForgetDescendants(old);
             ForgetEntry(old);
         }
         children.Clear();
@@ -588,9 +621,11 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     void RememberOrigin(string name, string hash)
     {
         Observed(entries[name], hash);
-        if (original.TryGetValue(name, out string previous) && previous != hash)
-            original[name] = null;
-        else original.TryAdd(name, hash);
+        if (original.TryGetValue(name, out string previous))
+        {
+            if (previous != hash) InvalidateOrigin(name);
+        }
+        else if (!AmbiguousOrigin(name, mark: false)) original.Add(name, hash);
     }
 
     Node GetNode(string name)
@@ -645,13 +680,13 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                 if (!reads.TryGetValue(name, out var cache) && !small.ContainsKey(name))
                 {
                     long size = entries[name].Size;
+                    long version = generationId;
                     bool retain = !write && size is >= 0 and <= 65536 && small.Count + reservedFiles < 1024 && retained + reservedBytes + size <= 4 * 1024 * 1024;
                     Downloaded copy;
                     try
                     {
-                        if (retain && FetchSmall != null)
+                        if (retain && CanReadSmall)
                         {
-                            long version = generationId;
                             // Reserve before releasing the volume lock. Every successful
                             // open needs its exact bytes to seed a later partial write.
                             reservedFiles++;
@@ -665,7 +700,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                             }
                             // A concurrent refresh, replacement or writer invalidates
                             // this result. Resolve the name again before showing bytes.
-                            if (!node.Linked || version != generationId || current != Interlocked.Read(ref requested) ||
+                            if (!node.Linked || !ReadCurrent(version) ||
                                 Offline || local.Contains(name) || reads.ContainsKey(name))
                                 return retryLength ? OpenFile(raw, access, out n, out d, out info, false) : STATUS_IO_DEVICE_ERROR;
                             if (small.TryGetValue(name, out var shared))
@@ -680,9 +715,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                             d = data;
                             return GetFileInfo(n, d, out info);
                         }
-                        long diskVersion = generationId;
-                        bool Needed() => node.Linked && node.Name == name && diskVersion == generationId &&
-                            current == Interlocked.Read(ref requested) &&
+                        bool Needed() => node.Linked && node.Name == name && ReadCurrent(version) &&
                             !Offline && !local.Contains(name) && !reads.ContainsKey(name) && !small.ContainsKey(name);
                         copy = ReadDisk(name, size, write ? 2 : 1, Needed);
                         if (copy != null) Track(copy.Path, size, copy.Hash);
@@ -702,12 +735,14 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                     catch (Reader.RevisionChanged) when (retryLength)
                     {
                         // Retry the read only. No staged bytes or user writes exist yet.
-                        RequestRefresh();
+                        if (ReadCurrent(version)) RequestRefresh();
                         return OpenFile(raw, access, out n, out d, out info, false);
                     }
                     catch (Exception e) when (ReadFailed(e))
                     {
-                        RequestRefresh();
+                        // A cancelled transfer from a previous session must not
+                        // invalidate downloads that began after reconnection.
+                        if (ReadCurrent(version)) RequestRefresh();
                         return STATUS_IO_DEVICE_ERROR;
                     }
                     reads[name] = cache = copy;
