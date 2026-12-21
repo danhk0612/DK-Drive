@@ -42,14 +42,16 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         public bool Linked = true;
     }
     readonly Dictionary<string, Entry> entries = new(StringComparer.OrdinalIgnoreCase);
-    // Retain membership across refreshes so Load can retire the previous
-    // children without scanning unrelated folders. Metadata stays in entries.
-    readonly Dictionary<string, HashSet<string>> childrenByFolder = new(StringComparer.OrdinalIgnoreCase);
-    HashSet<string> ChildNames(string dir)
+    // Share the listing's keys with change detection until the first local
+    // edit. Never mutate the previous server snapshot to update membership.
+    readonly Dictionary<string, ICollection<string>> childrenByFolder = new(StringComparer.OrdinalIgnoreCase);
+    HashSet<string> EditableChildren(string dir)
     {
-        if (!childrenByFolder.TryGetValue(dir, out var names))
-            childrenByFolder.Add(dir, names = new(StringComparer.OrdinalIgnoreCase));
-        return names;
+        childrenByFolder.TryGetValue(dir, out var names);
+        if (names is HashSet<string> editable) return editable;
+        var copy = new HashSet<string>(names ?? [], StringComparer.OrdinalIgnoreCase);
+        childrenByFolder[dir] = copy;
+        return copy;
     }
     readonly HashSet<string> loaded = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, Entry[]> listings = new(StringComparer.OrdinalIgnoreCase);
@@ -75,8 +77,59 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     }
     // Evicting a cache file does not end an editor session. Keep evidence of
     // which bytes were read. An ambiguous version must never permit publication.
-    readonly Dictionary<string, string> original = new(StringComparer.Ordinal);
-    internal int OriginCount => original.Count;
+    // Unlike the Windows listing, this tree survives an offline refresh and
+    // distinguishes server spellings. Only branches with evidence are kept.
+    sealed class OriginFolder
+    {
+        public readonly Dictionary<string, string> Files = new(StringComparer.Ordinal);
+        public HashSet<string> Children;
+    }
+    readonly Dictionary<string, OriginFolder> origins = new(StringComparer.Ordinal);
+    internal int OriginCount { get; private set; }
+    internal int OriginFolderCount => origins.Count;
+
+    OriginFolder OriginParent(string name)
+    {
+        origins.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(
+            Path.GetDirectoryName(name.AsSpan()), out var folder);
+        return folder;
+    }
+
+    void AddOrigin(string name, string hash)
+    {
+        var folder = OriginParent(name);
+        if (folder == null)
+        {
+            string dir = Parent(name);
+            origins.Add(dir, folder = new());
+            while (dir.Length != 0)
+            {
+                string parent = Parent(dir);
+                bool exists = origins.TryGetValue(parent, out var ancestor);
+                if (!exists) origins.Add(parent, ancestor = new());
+                (ancestor.Children ??= new(StringComparer.Ordinal)).Add(dir);
+                if (exists) break;
+                dir = parent;
+            }
+        }
+        folder.Files.Add(name, hash);
+        OriginCount++;
+    }
+
+    void RemoveOrigin(string name)
+    {
+        var folder = OriginParent(name);
+        if (folder == null || !folder.Files.Remove(name)) return;
+        OriginCount--;
+        while (folder.Files.Count == 0 && folder.Children is not { Count: > 0 })
+        {
+            name = Parent(name);
+            origins.Remove(name);
+            if (name.Length == 0) break;
+            folder = OriginParent(name);
+            folder.Children.Remove(name);
+        }
+    }
 
     // A session-local Bloom filter for paths whose original is no longer
     // trustworthy. A collision can only withhold a baseline, never grant one.
@@ -102,7 +155,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     void InvalidateOrigin(string name)
     {
         AmbiguousOrigin(name, mark: true);
-        original.Remove(name);
+        RemoveOrigin(name);
     }
     public int MetadataRequests { get; private set; }
     public Func<string, long, byte[]> FetchSmall { get; init; }
@@ -270,14 +323,14 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             string name = item.Name;
             using var file = item.OpenSource();
             if (!entries.TryAdd(name, new Entry(name, false, file.Length, (ulong)File.GetLastWriteTimeUtc(file.SafeFileHandle).ToFileTimeUtc()))) throw new RecoveryChanged();
-            ChildNames(Parent(name)).Add(name);
-            original.Add(name, item.Receipt.Baseline);
+            EditableChildren(Parent(name)).Add(name);
+            AddOrigin(name, item.Receipt.Baseline);
             local.Add(name);
             for (var dir = Parent(name); dir.Length != 0; dir = Parent(dir))
             {
                 if (entries.TryGetValue(dir, out var existing) && (!existing.Directory || existing.Name != dir))
                     throw new RecoveryChanged();
-                if (entries.TryAdd(dir, new Entry(dir, true, 0))) ChildNames(Parent(dir)).Add(dir);
+                if (entries.TryAdd(dir, new Entry(dir, true, 0))) EditableChildren(Parent(dir)).Add(dir);
             }
         }
         Staged();
@@ -351,6 +404,13 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     protected virtual void Listed(string dir, Dictionary<string, Entry> batch, HashSet<string> localNames) { }
     protected virtual void RemovedDescendant(string name) { }
 
+    // Dictionary.Remove keeps the old buckets. Reclaim a large, mostly
+    // empty table after a confirmed listing, without dropping live records.
+    protected static void TrimSparse<T>(Dictionary<string, T> table)
+    {
+        if (table.Capacity >= 4096 && table.Count <= table.Capacity / 4) table.TrimExcess();
+    }
+
     void ForgetEntry(string name)
     {
         entries.Remove(name);
@@ -382,17 +442,34 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
 
     void CheckOrigins(string dir, Dictionary<string, Entry> batch)
     {
-        int start = dir.Length == 0 ? 0 : dir.Length + 1;
-        var children = batch.GetAlternateLookup<ReadOnlySpan<char>>();
-        foreach (var (name, hash) in original)
+        if (!origins.TryGetValue(dir, out var folder)) return;
+        bool Present(string name, bool directory) =>
+            batch.TryGetValue(name, out var entry) && entry.Name == name && entry.Directory == directory;
+
+        // Defer pruning until traversal ends. A missing ancestor can contain
+        // both a protected local edit and invalid remote siblings.
+        List<string> missing = null;
+        foreach (var (name, hash) in folder.Files)
         {
-            if (hash == null || name.Length <= start || !name.StartsWith(dir, StringComparison.Ordinal) ||
-                (start != 0 && name[start - 1] != '\\') || local.Contains(name)) continue;
-            int end = name.IndexOf('\\', start);
-            var child = name.AsSpan(0, end < 0 ? name.Length : end);
-            if (!children.TryGetValue(child, out var next) || next.Directory != (end >= 0) ||
-                !child.SequenceEqual(next.Name.AsSpan())) InvalidateOrigin(name);
+            if (hash != null && !Present(name, false) && !local.Contains(name)) (missing ??= []).Add(name);
         }
+        Stack<string> pending = null;
+        if (folder.Children != null)
+            foreach (string child in folder.Children)
+                if (!Present(child, true)) (pending ??= new()).Push(child);
+        while (pending != null && pending.TryPop(out string path))
+        {
+            var branch = origins[path];
+            foreach (var (name, hash) in branch.Files)
+                if (hash != null && !local.Contains(name)) (missing ??= []).Add(name);
+            if (branch.Children != null)
+                foreach (string child in branch.Children) pending.Push(child);
+        }
+        if (missing == null) return;
+        foreach (string name in missing) InvalidateOrigin(name);
+        TrimSparse(folder.Files);
+        if (folder.Children is { Capacity: >= 4096 } children && children.Count <= children.Capacity / 4)
+            children.TrimExcess();
     }
 
     void Load(string dir)
@@ -415,10 +492,12 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                 string leaf = item.Name;
                 if (MountPlan.AmbiguousWindowsName(leaf) || dir.Length == 0 && !leaf.StartsWith(prefix, StringComparison.Ordinal))
                     throw new IOException("Invalid remote name");
-                var entry = dir.Length == 0 ? item : item with { Name = Path.Combine(dir, leaf) };
+                string name = dir.Length == 0 ? leaf : Path.Combine(dir, leaf);
                 // Share unchanged, immutable metadata with open cursors and
                 // observations. File bytes still expire with this generation.
-                if (entries.TryGetValue(entry.Name, out var prior) && prior == entry) entry = prior;
+                var entry = entries.TryGetValue(name, out var prior) && prior.Name == name &&
+                    prior.Directory == item.Directory && prior.Size == item.Size && prior.LastWrite == item.LastWrite
+                    ? prior : dir.Length == 0 ? item : item with { Name = name };
                 if (!batch.TryAdd(entry.Name, entry)) throw new IOException("Ambiguous names");
             }
         }
@@ -432,41 +511,47 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         // removed the parent or replaced it with a file. Never publish here.
         var folders = batch.Values.Where(x => x.Directory).Select(x => x.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int start = dir.Length == 0 ? 0 : dir.Length + 1;
+        var paths = entries.GetAlternateLookup<ReadOnlySpan<char>>();
         foreach (string path in local)
         {
-            string child = path;
-            while (child.Length > 0 && Parent(child) != dir) child = Parent(child);
-            if (child.Length == 0) continue;
-            var existing = entries[child];
+            if (path.Length <= start || !path.StartsWith(dir, StringComparison.Ordinal) ||
+                (start != 0 && path[start - 1] != '\\')) continue;
+            int end = path.IndexOf('\\', start);
+            var existing = paths[path.AsSpan(0, end < 0 ? path.Length : end)];
+            string child = existing.Name;
+            if (!keep.Add(child)) continue;
             if (batch.TryGetValue(child, out var arrival))
             {
                 localOnly.Remove(child);
                 if (arrival.Name != child) folders.Remove(child);
             }
             batch[child] = existing;
-            keep.Add(child);
         }
 
         // A disconnected session exposes only the local overlay. On the next
         // refresh the server hierarchy is discovered again from the root.
-        var children = ChildNames(dir);
-        foreach (string old in children)
+        if (childrenByFolder.TryGetValue(dir, out var children))
         {
-            remote.Remove(old);
-            if (keep.Contains(old)) continue;
-            // An offline listing also drops the parent membership. Its cached
-            // descendants would otherwise be unreachable after reconnection.
-            if (!folders.Contains(old)) ForgetDescendants(old);
-            ForgetEntry(old);
+            foreach (string old in children)
+            {
+                remote.Remove(old);
+                if (keep.Contains(old)) continue;
+                // An offline listing also drops the parent membership. Its cached
+                // descendants would otherwise be unreachable after reconnection.
+                // Case-only replacement can point at a different SFTP subtree.
+                if (!folders.Contains(old) || batch[old].Name != old) ForgetDescendants(old);
+                ForgetEntry(old);
+            }
         }
-        children.Clear();
-        children.EnsureCapacity(batch.Count);
-        foreach (var child in batch.Values)
+        childrenByFolder[dir] = batch.Keys;
+        foreach (var child in batch.Values) entries[child.Name] = child;
+        if (!Offline && remote.Contains(dir))
         {
-            entries[child.Name] = child;
-            children.Add(child.Name);
+            TrimSparse(entries);
+            TrimSparse(origins);
+            Listed(dir, batch, keep);
         }
-        if (!Offline && remote.Contains(dir)) Listed(dir, batch, keep);
         remote.UnionWith(folders);
         listings.Remove(dir);
         loaded.Add(dir);
@@ -570,7 +655,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             // Keep each cursor on its immutable snapshot until the batch ends.
             if (!listings.TryGetValue(dir, out var children))
             {
-                children = ChildNames(dir).Select(name => entries[name])
+                children = childrenByFolder[dir].Select(name => entries[name])
                     .OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase).ToArray();
                 listings[dir] = children;
                 ListingBuilds++;
@@ -634,11 +719,11 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     void RememberOrigin(string name, string hash)
     {
         Observed(entries[name], hash);
-        if (original.TryGetValue(name, out string previous))
+        if (OriginParent(name)?.Files.TryGetValue(name, out string previous) == true)
         {
             if (previous != hash) InvalidateOrigin(name);
         }
-        else if (!AmbiguousOrigin(name, mark: false)) original.Add(name, hash);
+        else if (!AmbiguousOrigin(name, mark: false)) AddOrigin(name, hash);
     }
 
     Node GetNode(string name, bool attributesOnly = false)
@@ -941,12 +1026,12 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             if (!receipts.PrepareNew(name, path)) return STATUS_IO_DEVICE_ERROR;
             using var empty = File.Open(path, FileMode.CreateNew, FileAccess.Write);
             // A new local file is never proof of a previous server version.
-            original.Remove(name);
+            RemoveOrigin(name);
             localOnly.Add(name);
             local.Add(name);
         }
         entries.Add(name, new Entry(name, dir, 0, (ulong)DateTime.UtcNow.ToFileTimeUtc()));
-        ChildNames(Parent(name)).Add(name);
+        EditableChildren(Parent(name)).Add(name);
         listings.Remove(Parent(name));
         int status = Open(raw, opts, access, out n, out d, out info, out normal);
         if (!dir && status == 0) { ((Node)n).Changed((FileStream)d); Staged(); }
@@ -1201,7 +1286,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         }
         if (old == null)
         {
-            original.Remove(dest);
+            RemoveOrigin(dest);
             localOnly.Add(dest);
         }
         ForgetSmall(node.Name);
@@ -1209,7 +1294,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         if (nodes.Remove(dest, out var prior)) prior.Linked = false;
         nodes.Remove(node.Name);
         entries.Remove(node.Name);
-        var siblings = ChildNames(Parent(node.Name));
+        var siblings = EditableChildren(Parent(node.Name));
         siblings.Remove(node.Name);
         siblings.Add(dest);
         local.Remove(node.Name);
@@ -1227,7 +1312,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     {
         // A failed commit must not be retried by a no-op open or a rename.
         node.Save = SaveState.Unconfirmed;
-        receipts.Seal(node.Name, file, original.GetValueOrDefault(node.Name));
+        receipts.Seal(node.Name, file, OriginParent(node.Name)?.Files.GetValueOrDefault(node.Name));
         if (node.Writers.ContainsKey(file)) node.Writers[file] = false;
         node.Save = SaveState.Clean;
     }

@@ -422,6 +422,7 @@ sealed class PcDrive : IDisposable
                     old.Directory == current.Directory) continue;
                 Add(current, Fsp.Interop.NotifyAction.Added);
             }
+            TrimSparse(observations);
             if (changes.Count != 0) ReportChanges(changes.ToArray());
         }
         // WinFsp fine-grained dispatch. All mutable filesystem state stays

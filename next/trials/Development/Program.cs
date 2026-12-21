@@ -297,7 +297,7 @@ static void CheckRemovedFolders(int changes, bool reuse = false, bool interrupt 
             }
             finally { fs.Close(node, handle); }
             Check(!Directory.EnumerateFiles(reads).Any(), "removed folder retained a closed read");
-            Check(fs.OriginCount == 0, "removed path retained in the live baseline map");
+            Check(fs.OriginCount == 0 && fs.OriginFolderCount == 0, "removed path retained in the live baseline map");
             if (changes > 1)
             {
                 if (i == 49 || (i + 1) % 500 == 0)
@@ -440,6 +440,16 @@ if (args.Length != 0 && args[0] is "--soak" or "--soak-reuse")
     if (args.Length > 2 || args.Length == 2 && (!int.TryParse(args[1], out changes) || changes < 1))
         throw new ArgumentException("Expected a positive folder count");
     CheckRemovedFolders(changes, reuse: args[0] == "--soak-reuse");
+    return;
+}
+if (args is ["--verify-origins"])
+{
+    OriginChecks.Run();
+    return;
+}
+if (args is ["--many-folders"])
+{
+    FolderChecks.Run();
     return;
 }
 if (args is ["--verify-startup"])
