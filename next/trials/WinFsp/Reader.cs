@@ -18,6 +18,7 @@ sealed class Reader(int port, string token) : IDisposable
         Timeout = TimeSpan.FromSeconds(10)
     };
     static readonly XNamespace Dav = "DAV:";
+    internal bool VerifyDownloads { get; init; }
 
     HttpResponseMessage Request(string relative, bool directory)
     {
@@ -111,7 +112,8 @@ sealed class Reader(int port, string token) : IDisposable
         return entries;
     }
 
-    internal sealed class LengthChanged() : IOException("Server length changed after listing");
+    internal class RevisionChanged() : IOException("Server file changed during read");
+    internal sealed class LengthChanged() : RevisionChanged;
 
     public string Fetch(string relative, string path, long expected)
     {
@@ -124,7 +126,8 @@ sealed class Reader(int port, string token) : IDisposable
     public string FetchRemote(string relative, string path, long expected, string fs, int control, string secret, CancellationToken cancel = default)
     {
         using var response = OpenRemote(relative, fs, control, secret, cancel);
-        return Save(response, path, expected, cancel);
+        return Save(response, path, expected, cancel, VerifyDownloads
+            ? hash => ConfirmRemote(response, hash, relative, expected, fs, control, secret, cancel) : null);
     }
 
     public byte[] FetchSmall(string relative, long expected, string fs, int control, string secret, CancellationToken cancel = default)
@@ -142,7 +145,28 @@ sealed class Reader(int port, string token) : IDisposable
         if (input.ReadAsync(new byte[1].AsMemory(), timeout.Token).AsTask().GetAwaiter().GetResult() != 0)
             throw new LengthChanged();
         cancel.ThrowIfCancellationRequested();
+        if (VerifyDownloads)
+        {
+            // Bound the whole verification pass even if the sender trickles bytes.
+            timeout.CancelAfter(http.Timeout);
+            ConfirmRemote(response, SHA256.HashData(bytes), relative, expected, fs, control, secret, timeout.Token);
+        }
         return bytes;
+    }
+
+    // An in-place edit can leave both length and modification time unchanged.
+    // Reopen the pinned object and hash it without keeping a second copy.
+    void ConfirmRemote(HttpResponseMessage read, byte[] hash, string relative, long expected, string fs,
+        int control, string secret, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        using var current = OpenRemote(relative, fs, control, secret, cancel);
+        if (current.Content.Headers.ContentLength is long size && size != expected) throw new LengthChanged();
+        if (current.Content.Headers.LastModified != read.Content.Headers.LastModified) throw new RevisionChanged();
+        using var input = current.Content.ReadAsStream();
+        if (!CryptographicOperations.FixedTimeEquals(hash, HashBody(input, expected, cancel)))
+            throw new RevisionChanged();
+        cancel.ThrowIfCancellationRequested();
     }
 
     HttpResponseMessage OpenRemote(string relative, string fs, int control, string secret, CancellationToken cancel)
@@ -175,15 +199,34 @@ sealed class Reader(int port, string token) : IDisposable
                 new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
     }
 
-    string Save(HttpResponseMessage response, string path, long expected, CancellationToken cancel = default)
+    byte[] HashBody(Stream input, long expected, CancellationToken cancel, Stream output = null)
+    {
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new byte[(int)Math.Clamp(expected, 1, 65536)];
+        long remaining = expected;
+        while (true)
+        {
+            idle.CancelAfter(http.Timeout);
+            int count = input.ReadAsync(buffer.AsMemory(), idle.Token).AsTask().GetAwaiter().GetResult();
+            if (count == 0) break;
+            if (count > remaining) throw new LengthChanged();
+            remaining -= count;
+            sha.AppendData(buffer, 0, count);
+            output?.Write(buffer, 0, count);
+        }
+        if (remaining != 0) throw new LengthChanged();
+        return sha.GetHashAndReset();
+    }
+
+    string Save(HttpResponseMessage response, string path, long expected, CancellationToken cancel = default,
+        Action<byte[]> confirm = null)
     {
         if (response.Content.Headers.ContentLength is long length && length != expected)
             throw new LengthChanged();
         using var input = response.Content.ReadAsStream();
         string tmp = Path.Combine(Path.GetDirectoryName(path), Guid.NewGuid().ToString("N"));
-        using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = new byte[64 * 1024];
+        byte[] digest;
         var output = new FileInfo(tmp).Create(FileMode.CreateNew,
             FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.ReadAttributes | FileSystemRights.Synchronize,
             FileShare.None, 4096, FileOptions.None, null);
@@ -194,24 +237,17 @@ sealed class Reader(int port, string token) : IDisposable
             {
                 SetTemporary(output, true);
                 pendingDelete = true;
-                while (true)
-                {
-                    idle.CancelAfter(http.Timeout);
-                    int count = input.ReadAsync(buffer.AsMemory(), idle.Token).AsTask().GetAwaiter().GetResult();
-                    if (count == 0) break;
-                    if (count > expected - output.Position) throw new LengthChanged();
-                    sha.AppendData(buffer, 0, count);
-                    output.Write(buffer, 0, count);
-                }
+                digest = HashBody(input, expected, cancel, output);
                 if (output.Length != expected) throw new IOException("Incomplete file");
                 output.Flush(true);
                 cancel.ThrowIfCancellationRequested();
+                confirm?.Invoke(digest);
                 SetTemporary(output, false);
                 pendingDelete = false;
             }
             cancel.ThrowIfCancellationRequested();
             File.Move(tmp, path);
-            return Convert.ToHexString(sha.GetHashAndReset());
+            return Convert.ToHexString(digest);
         }
         catch
         {

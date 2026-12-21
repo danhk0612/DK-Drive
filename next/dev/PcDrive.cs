@@ -138,7 +138,7 @@ sealed class PcDrive : IDisposable
         var stage = Area("stage");
         var history = Area("history");
         Area("receipts");
-        reader = new Reader(control, token);
+        reader = new Reader(control, token) { VerifyDownloads = true };
         Entry[] List(string dir) => Read(cancel => reader.ListRemote(dir, remote, control, controlToken, cancel));
         Downloaded Fetch(string name, long size, CancellationToken refresh) => Read(cancel =>
         {
@@ -350,6 +350,12 @@ sealed class PcDrive : IDisposable
                     Filter = Fsp.Interop.NotifyFilter.ChangeLastWrite
                 }]);
             observations[entry.Name] = (entry, hash);
+        }
+
+        protected override void RemovedDescendant(string name)
+        {
+            snapshots.Remove(name);
+            observations.Remove(name);
         }
 
         protected override void Listed(string dir, Dictionary<string, Entry> batch, HashSet<string> localNames)

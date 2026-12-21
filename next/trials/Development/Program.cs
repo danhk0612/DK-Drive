@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using DKDrive;
@@ -243,6 +244,80 @@ static void CheckRefresh(string stage, string history, string reads, Receipts re
     Console.WriteLine($"PASS memory and disk read callbacks preserve open handles across {cycles * sizes.Length} changes");
 }
 
+static void CheckRemovedFolders(int changes)
+{
+    var root = Directory.CreateTempSubdirectory("dk-folders-");
+    try
+    {
+        string Area(string name) => root.CreateSubdirectory(name).FullName;
+        string stage = Area("stage"), reads = Area("reads");
+        var profile = new Profile { Drive = "U:", Host = "test.invalid", User = "test" };
+        int version = 0;
+        string Folder() => "folder-" + version;
+        Entry[] List(string dir) => dir switch
+        {
+            "" => [new Entry(Folder(), true, 0)],
+            _ when dir == Folder() => [new Entry("sub", true, 0)],
+            _ when dir == Folder() + @"\sub" => [new Entry("item", false, 65537)],
+            _ => throw new InvalidOperationException("queried a removed folder")
+        };
+        var fs = new PcDrive.EditVolume(stage, Area("history"), new Receipts(root.FullName, profile.Id),
+            List, (_, _, _) =>
+            {
+                var path = Path.Combine(reads, Guid.NewGuid().ToString("N"));
+                byte[] data = new byte[65537];
+                data[0] = (byte)version;
+                File.WriteAllBytes(path, data);
+                return new Downloaded(path, Convert.ToHexString(SHA256.HashData(data)));
+            }, profile) { ReportChanges = _ => { }, CacheLimit = 4 << 20 };
+        fs.LoadRoot();
+        using var process = Process.GetCurrentProcess();
+        var timer = Stopwatch.StartNew();
+        var cpu = process.TotalProcessorTime;
+        for (int i = 0; i < changes; i++)
+        {
+            string name = @"\" + Folder() + @"\sub\item";
+            Check(fs.Open(name, 0, 1, out var node, out var handle, out _, out _) == 0, "nested open");
+            try
+            {
+                version++;
+                fs.RefreshListing();
+                Check(fs.Open(name, 0, 1, out _, out _, out _, out _) < 0, "removed file reopened");
+                Check(((FileStream)handle).ReadByte() == (byte)i, "removed folder invalidated an open read");
+            }
+            finally { fs.Close(node, handle); }
+            Check(!Directory.EnumerateFiles(reads).Any(), "removed folder retained a closed read");
+            if (changes > 1)
+            {
+                if (i == 49 || (i + 1) % 500 == 0)
+                {
+                    long managed = GC.GetTotalMemory(true);
+                    process.Refresh();
+                    Console.WriteLine($"folders={i + 1} elapsed={timer.Elapsed.TotalSeconds:F1}s " +
+                        $"cpu={(process.TotalProcessorTime - cpu).TotalSeconds:F2}s handles={process.HandleCount} " +
+                        $"managed={managed} private={process.PrivateMemorySize64}");
+                }
+                Thread.Sleep(40);
+            }
+        }
+        fs.ReleaseReads();
+        Check(!Directory.EnumerateFiles(stage).Any(), "remote read created an edit");
+        Console.WriteLine($"PASS {changes} removed folders release closed reads and preserve active handles");
+    }
+    finally { root.Delete(true); }
+}
+
+if (args is ["--soak"])
+{
+    CheckRemovedFolders(2000);
+    return;
+}
+if (args is ["--verify-transfer"])
+{
+    await TransferChecks.Run();
+    return;
+}
+CheckRemovedFolders(1);
 foreach (string mode in new[] { "locked", "rejected", "renamed", "shared-close", "replace", "writer-replace", "cleanup", "close" })
     CheckInterruptedSave(mode);
 var root = Directory.CreateTempSubdirectory("dk-development-");

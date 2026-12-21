@@ -1,4 +1,5 @@
 using Fsp;
+using Microsoft.Win32.SafeHandles;
 using Info = Fsp.Interop.FileInfo;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -86,6 +87,61 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         public readonly long Bytes = bytes;
         public int Handles;
         public bool Deleted;
+        public FileId? ReadId;
+        public string ReadHash;
+        public bool RetryDelete;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    readonly record struct FileId(ulong Volume, ulong Low, ulong High);
+
+    [DllImport("kernel32.dll")]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out FileId id, uint size);
+    [DllImport("kernel32.dll")]
+    static extern bool SetFileInformationByHandle(SafeFileHandle file, int infoClass, ref int info, uint size);
+
+    static FileId? Identity(SafeFileHandle handle)
+    {
+        const int FileIdInfo = 18;
+        return GetFileInformationByHandleEx(handle, FileIdInfo, out var id, (uint)Marshal.SizeOf<FileId>())
+            && (id.Low != 0 || id.High != 0) ? id : null;
+    }
+
+    // Only delete through the verified handle, never through a path that
+    // could have been reused. After a delayed cleanup, also check the bytes.
+    bool RemoveRead(string path, Allocation copy)
+    {
+        try
+        {
+            RecoveryItem.CheckWorkPath(Parent(stage), path);
+            using var file = new FileInfo(path).Create(FileMode.Open,
+                FileSystemRights.Read | FileSystemRights.Delete, copy.RetryDelete ? FileShare.None : FileShare.Read,
+                65536, FileOptions.SequentialScan, null);
+            if (copy.ReadId == null || Identity(file.SafeFileHandle) != copy.ReadId ||
+                (copy.RetryDelete && Convert.ToHexString(SHA256.HashData(file)) != copy.ReadHash))
+            {
+                // Keep charging the unowned file, but never try to delete it again.
+                copy.RetryDelete = false;
+                return false;
+            }
+            const int FileDispositionInfo = 4;
+            int delete = 1;
+            if (SetFileInformationByHandle(file.SafeFileHandle, FileDispositionInfo, ref delete, sizeof(int)))
+                return true;
+        }
+        catch (FileNotFoundException) { return true; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        copy.RetryDelete = true;
+        return false;
+    }
+
+    void RetryRetiredReads(long budget = -1)
+    {
+        foreach (var (path, copy) in allocations)
+        {
+            if (temporary <= budget) break;
+            if (copy.RetryDelete && copy.Handles == 0 && RemoveRead(path, copy)) ForgetCopy(path);
+        }
     }
     readonly Dictionary<string, Allocation> allocations = new(StringComparer.OrdinalIgnoreCase);
     internal void CountExistingCopies(string readsFolder, string previewFolder)
@@ -93,11 +149,22 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         temporary = checked(HistoryBytes(new DirectoryInfo(readsFolder)) +
             HistoryBytes(new DirectoryInfo(previewFolder)));
     }
-    void Track(string path, long size)
+    void Track(string path, long size, string readHash = null)
     {
         if (CacheLimit == long.MaxValue) return;
         long bytes = Charge(size);
-        allocations.Add(path, new Allocation(bytes));
+        var copy = new Allocation(bytes);
+        if (readHash != null && Parent(path) == Path.Combine(Parent(stage), "reads"))
+        {
+            copy.ReadHash = readHash;
+            try
+            {
+                using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                copy.ReadId = Identity(handle);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        allocations.Add(path, copy);
         temporary = checked(temporary + bytes);
     }
     void ForgetCopy(string path)
@@ -109,6 +176,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         long left = CacheLimit - used;
         if (DownloadingBytes > left || bytes > (left - DownloadingBytes) / copies) return false;
         long budget = left - DownloadingBytes - bytes * copies;
+        if (temporary > budget) RetryRetiredReads(budget);
         if (temporary <= budget) return true;
 
         // A refresh invalidates every listing, but a removed folder may never
@@ -119,7 +187,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             if (loaded.Contains(Parent(name)) || local.Contains(name) ||
                 !allocations.TryGetValue(path, out var allocation) || allocation.Handles != 0) continue;
             Retire(path);
-            if (allocations.ContainsKey(path)) continue;
+            // Never route a locked copy back through path-only deletion.
             reads.Remove(name);
             if (temporary <= budget) return true;
         }
@@ -190,6 +258,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     // Called only after the dispatcher stops. Staged edits and history stay intact.
     internal void ReleaseReads()
     {
+        RetryRetiredReads();
         foreach (var file in reads.Values) Retire(file.Path);
         reads.Clear();
     }
@@ -245,6 +314,36 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     }
 
     protected virtual void Listed(string dir, Dictionary<string, Entry> batch, HashSet<string> localNames) { }
+    protected virtual void RemovedDescendant(string name) { }
+
+    void ForgetEntry(string name)
+    {
+        entries.Remove(name);
+        ForgetSmall(name);
+        if (reads.Remove(name, out var cached)) Retire(cached.Path);
+        if (nodes.Remove(name, out var node)) node.Linked = false;
+    }
+
+    // A missing folder will never be listed again. The caller excludes every
+    // ancestor of a local edit. Keep open handles and original hash evidence.
+    void ForgetDescendants(string folder)
+    {
+        if (!childrenByFolder.ContainsKey(folder)) return;
+        var pending = new Stack<string>();
+        pending.Push(folder);
+        while (pending.TryPop(out string dir))
+        {
+            loaded.Remove(dir);
+            listings.Remove(dir);
+            if (!childrenByFolder.Remove(dir, out var children)) continue;
+            foreach (string name in children)
+            {
+                if (remote.Remove(name) || childrenByFolder.ContainsKey(name)) pending.Push(name);
+                ForgetEntry(name);
+                RemovedDescendant(name);
+            }
+        }
+    }
 
     void CheckOrigins(string dir, Dictionary<string, Entry> batch)
     {
@@ -316,10 +415,8 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         {
             remote.Remove(old);
             if (keep.Contains(old)) continue;
-            entries.Remove(old);
-            ForgetSmall(old);
-            if (reads.Remove(old, out var cached)) Retire(cached.Path);
-            if (nodes.Remove(old, out var node)) node.Linked = false;
+            if (!Offline && remote.Contains(dir) && !folders.Contains(old)) ForgetDescendants(old);
+            ForgetEntry(old);
         }
         children.Clear();
         children.EnsureCapacity(batch.Count);
@@ -341,8 +438,13 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         // delete sharing, and continue reading their original version.
         try
         {
-            File.Delete(path);
-            if (allocations.TryGetValue(path, out var allocation))
+            allocations.TryGetValue(path, out var allocation);
+            if (allocation?.ReadHash != null)
+            {
+                if (!RemoveRead(path, allocation)) return;
+            }
+            else File.Delete(path);
+            if (allocation != null)
             {
                 allocation.Deleted = true;
                 if (allocation.Handles == 0) ForgetCopy(path);
@@ -583,7 +685,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                             current == Interlocked.Read(ref requested) &&
                             !Offline && !local.Contains(name) && !reads.ContainsKey(name) && !small.ContainsKey(name);
                         copy = ReadDisk(name, size, write ? 2 : 1, Needed);
-                        if (copy != null) Track(copy.Path, size);
+                        if (copy != null) Track(copy.Path, size, copy.Hash);
                         // The download owns a unique path until it joins reads.
                         // A refresh or a competing open may have won the race.
                         if (copy == null || !Needed())
@@ -597,7 +699,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                         return Refuse(name, write ? Request.Preview : Request.Read,
                             e is CacheFull ? SpaceIssue.Cache : SpaceIssue.Disk);
                     }
-                    catch (Reader.LengthChanged) when (retryLength)
+                    catch (Reader.RevisionChanged) when (retryLength)
                     {
                         // Retry the read only. No staged bytes or user writes exist yet.
                         RequestRefresh();

@@ -362,6 +362,78 @@ static void CheckStaleReads()
     finally { temp.Delete(true); }
 }
 CheckStaleReads();
+static void CheckLockedRead(string change)
+{
+    var temp = Directory.CreateTempSubdirectory("dk-locked-read-");
+    try
+    {
+        const int full = unchecked((int)0xC000007F);
+        var reads = temp.CreateSubdirectory("reads");
+        string prior = Path.Combine(reads.FullName, "prior");
+        File.WriteAllText(prior, "other session");
+        var data = new byte[65537];
+        int calls = 0;
+        var fs = new TrialDrive(temp.CreateSubdirectory("stage").FullName, "",
+            temp.CreateSubdirectory("history").FullName, null,
+            _ => [new Entry("data", false, data.Length)], (_, _) =>
+            {
+                var path = Path.Combine(reads.FullName, (++calls).ToString());
+                File.WriteAllBytes(path, data);
+                return new Downloaded(path, Convert.ToHexString(SHA256.HashData(data)));
+            }, _ => throw new IOException(), () => { }, 60000, 1 << 20)
+        { CacheLimit = 4096 + 69632 };
+        fs.CountExistingCopies(reads.FullName, temp.CreateSubdirectory("preview").FullName);
+        Check(fs.Open(@"\data", 0, 1, out var node, out var handle, out _, out _) == 0, "initial read");
+        fs.Close(node, handle);
+        string first = Path.Combine(reads.FullName, "1");
+        if (change == "before")
+        {
+            File.Move(first, first + ".moved");
+            File.WriteAllBytes(first, data);
+            fs.RequestRefresh();
+        }
+        else using (var locked = File.Open(first, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            fs.RequestRefresh();
+            Check(fs.Open(@"\data", 0, 1, out _, out _, out _, out _) == full && calls == 1 &&
+                locked.ReadByte() == 0, "locked copy lost or no longer charged");
+        }
+        if (change == "replaced")
+        {
+            // Even identical content does not authorize deleting a different file.
+            File.Move(first, first + ".moved");
+            File.WriteAllBytes(first, data);
+        }
+        if (change == "modified")
+        {
+            var stamp = File.GetLastWriteTimeUtc(first);
+            data[^1] = 42;
+            File.WriteAllBytes(first, data);
+            File.SetLastWriteTimeUtc(first, stamp);
+        }
+        if (change == "gone") File.Delete(first);
+        if (change is "retry" or "gone")
+        {
+            data[0] = 17;
+            Check(fs.Open(@"\data", 0, 1, out node, out handle, out _, out _) == 0 && calls == 2,
+                "unlocked read still charged");
+            Check(((FileStream)handle).ReadByte() == 17 && !File.Exists(first), "stale read after retry");
+            fs.Close(node, handle);
+        }
+        else if (change != "detach")
+            Check(fs.Open(@"\data", 0, 1, out _, out _, out _, out _) == full && calls == 1,
+                "external copy no longer charged");
+        fs.ReleaseReads();
+        if (change is "modified" or "replaced" or "before")
+            Check(File.ReadAllBytes(first).SequenceEqual(data), "external copy removed");
+        else Check(reads.GetFiles().Length == 1, "retired read left on disk");
+        Check(File.ReadAllText(prior) == "other session", "prior cache removed");
+        Console.WriteLine($"PASS locked read {change} preserves ownership and quota");
+    }
+    finally { temp.Delete(true); }
+}
+foreach (string change in new[] { "retry", "detach", "modified", "replaced", "gone", "before" }) CheckLockedRead(change);
+
 static void CheckDiskRefresh(int cancelled)
 {
     // A manual refresh while downloading must invalidate even a same-size copy.

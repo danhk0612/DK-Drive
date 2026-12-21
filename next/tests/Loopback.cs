@@ -199,7 +199,7 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
                 Assert.Equal(edited, File.ReadAllBytes(Path.Combine(local, name)));
                 if (racing || test == "current") Assert.Equal(second, File.ReadAllBytes(other));
             }
-            if ((test is "current" or "edit-race") && actual != null)
+            if ((test is "current" or "edit-race" or "new" or "race") && actual != null)
                 currentTag = await ReadTag(name, actual);
             bool ok = AcceptPut(test, codes, actual, baseline, edited, second, tag, currentTag);
             Mark($"{round} {test} HTTP={string.Join("/", codes)} expected={ok}");
@@ -228,11 +228,14 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
         Assert.Empty(failed);
     }
 
+    static string? ParseStrongTag(string? value) =>
+        System.Net.Http.Headers.EntityTagHeaderValue.TryParse(value, out var tag) &&
+        !tag.IsWeak && tag.Tag != "*" ? tag.Tag : null;
+
     static string StrongTag(HttpResponseMessage response)
     {
         if (response.Headers.NonValidated.TryGetValues("ETag", out var values) && values.Count == 1 &&
-            System.Net.Http.Headers.EntityTagHeaderValue.TryParse(values.Single(), out var tag) &&
-            !tag.IsWeak && tag.Tag != "*") return tag.Tag;
+            ParseStrongTag(values.Single()) is { } tag) return tag;
         throw new IOException("단일 강한 ETag를 확인할 수 없습니다.");
     }
 
@@ -265,9 +268,10 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
             "edit-race" => !string.IsNullOrEmpty(previousTag) && !string.IsNullOrEmpty(currentTag)
                 && previousTag != currentTag && ((codes is [200 or 204, 412] && actual.SequenceEqual(edited)) ||
                                                 (codes is [412, 200 or 204] && actual.SequenceEqual(second))),
-            "new" => codes is [201] && actual.SequenceEqual(edited),
-            "race" => (codes is [201, 412] && actual.SequenceEqual(edited)) ||
-                      (codes is [412, 201] && actual.SequenceEqual(second)),
+            "new" => ParseStrongTag(currentTag) != null && codes is [201] && actual.SequenceEqual(edited),
+            "race" => ParseStrongTag(currentTag) != null &&
+                ((codes is [201, 412] && actual.SequenceEqual(edited)) ||
+                 (codes is [412, 201] && actual.SequenceEqual(second))),
             "stale" or "same-time" => !string.IsNullOrEmpty(previousTag) && !string.IsNullOrEmpty(currentTag)
                 && previousTag != currentTag && codes is [412] && actual.SequenceEqual(baseline),
             "existing" or "invalid" => codes is [412] && actual.SequenceEqual(baseline),
@@ -296,8 +300,12 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
     [InlineData("delayed", 412, 0, "second", "v1", false)]
     [InlineData("delayed", 204, 0, "client", "v1", false)]
     [InlineData("delayed", 412, 0, null, "v1", false)]
-    [InlineData("new", 201, 0, "client", null, true)]
-    [InlineData("new", 201, 412, "client", null, false)]
+    [InlineData("new", 201, 0, "client", "\"v2\"", true)]
+    [InlineData("new", 201, 0, "client", null, false)]
+    [InlineData("new", 201, 0, "client", "W/\"v2\"", false)]
+    [InlineData("new", 201, 0, "second", "\"v2\"", false)]
+    [InlineData("new", 201, 0, null, "\"v2\"", false)]
+    [InlineData("new", 201, 412, "client", "\"v2\"", false)]
     [InlineData("edit-race", 200, 412, "client", "v2", true)]
     [InlineData("edit-race", 412, 204, "second", "v2", true)]
     [InlineData("edit-race", 204, 412, "second", "v2", false)]
@@ -309,10 +317,15 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
     [InlineData("edit-race", 204, 412, "client", null, false)]
     [InlineData("edit-race", 204, 412, null, "v2", false)]
     [InlineData("edit-race", 204, 0, "client", "v2", false)]
-    [InlineData("race", 201, 412, "client", null, true)]
-    [InlineData("race", 412, 201, "second", null, true)]
-    [InlineData("race", 412, 201, "client", null, false)]
-    [InlineData("race", 201, 201, "client", null, false)]
+    [InlineData("race", 201, 412, "client", "\"v2\"", true)]
+    [InlineData("race", 412, 201, "second", "\"v2\"", true)]
+    [InlineData("race", 201, 412, "client", null, false)]
+    [InlineData("race", 412, 201, "second", null, false)]
+    [InlineData("race", 201, 412, "client", "W/\"v2\"", false)]
+    [InlineData("race", 412, 201, "second", "W/\"v2\"", false)]
+    [InlineData("race", 201, 412, "second", "\"v2\"", false)]
+    [InlineData("race", 412, 201, "client", "\"v2\"", false)]
+    [InlineData("race", 201, 201, "client", "\"v2\"", false)]
     [InlineData("unknown", 412, 0, "server", null, false)]
     public void ConditionalPutRequiresDistinctRevisionAndExactBytes(string test, int firstCode,
         int secondCode, string? content, string? currentTag, bool expected)
@@ -321,7 +334,8 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
         var baseline = test switch { "same-time" => "change", "stale" => "external-update", _ => "server" };
         var utf8 = System.Text.Encoding.UTF8;
         Assert.Equal(expected, AcceptPut(test, codes, content == null ? null : utf8.GetBytes(content),
-            utf8.GetBytes(baseline), "client"u8.ToArray(), "second"u8.ToArray(), "v1", currentTag));
+            utf8.GetBytes(baseline), "client"u8.ToArray(), "second"u8.ToArray(),
+            test is "new" or "race" ? null : "v1", currentTag));
     }
 
     static StreamWriter? OpenDavTrace()
