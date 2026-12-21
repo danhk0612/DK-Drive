@@ -35,7 +35,10 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         public long OpenGeneration;
         // A rejected overwrite may close without Cleanup. Track which handles
         // actually changed bytes so an idle handle cannot cancel another save.
-        public readonly Dictionary<FileStream, bool> Writers = [];
+        Dictionary<FileStream, bool> writers;
+        public Dictionary<FileStream, bool> Writers => writers ??= [];
+        // Positive only while this node has been opened exclusively for metadata.
+        public int AttributeHandles;
         public bool Linked = true;
     }
     readonly Dictionary<string, Entry> entries = new(StringComparer.OrdinalIgnoreCase);
@@ -57,6 +60,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         public int Index = start;
     }
     readonly Dictionary<string, Node> nodes = new(StringComparer.OrdinalIgnoreCase);
+    internal int NodeCount => nodes.Count;
     readonly Dictionary<string, Downloaded> reads = new(StringComparer.OrdinalIgnoreCase);
     // Retain immutable remote bytes for this listing generation only. Open
     // descriptors keep their own reference across a refresh or replacement.
@@ -405,13 +409,17 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                 loaded.Clear();
                 listing = [];
             }
+            batch.EnsureCapacity(listing.Length);
             foreach (var item in listing)
             {
                 string leaf = item.Name;
                 if (MountPlan.AmbiguousWindowsName(leaf) || dir.Length == 0 && !leaf.StartsWith(prefix, StringComparison.Ordinal))
                     throw new IOException("Invalid remote name");
-                string name = Path.Combine(dir, leaf);
-                if (!batch.TryAdd(name, item with { Name = name })) throw new IOException("Ambiguous names");
+                var entry = dir.Length == 0 ? item : item with { Name = Path.Combine(dir, leaf) };
+                // Share unchanged, immutable metadata with open cursors and
+                // observations. File bytes still expire with this generation.
+                if (entries.TryGetValue(entry.Name, out var prior) && prior == entry) entry = prior;
+                if (!batch.TryAdd(entry.Name, entry)) throw new IOException("Ambiguous names");
             }
         }
 
@@ -610,7 +618,12 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         int status = OpenFile(raw, access, out n, out d, out info, true);
         // Use the spelling from the listing for change notifications too.
         // Otherwise WinFsp may report an upper-case alias to folder indexers.
-        normalized = status == 0 ? @"\" + ((Node)n).Name : null;
+        normalized = null;
+        if (status == 0)
+        {
+            string name = ((Node)n).Name;
+            normalized = raw.AsSpan(1).SequenceEqual(name) ? raw : @"\" + name;
+        }
         if (status == 0 && d is FileStream or byte[])
             Accepted(((Node)n).Name, d is FileStream { CanWrite: true } ? Request.Preview : Request.Read);
         return status;
@@ -628,11 +641,22 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         else if (!AmbiguousOrigin(name, mark: false)) original.Add(name, hash);
     }
 
-    Node GetNode(string name)
+    Node GetNode(string name, bool attributesOnly = false)
     {
-        if (nodes.TryGetValue(name, out var node)) return node;
+        if (nodes.TryGetValue(name, out var node))
+        {
+            // A data open can release the volume lock during download. Keep
+            // its node linked even if the last attribute handle then closes.
+            if (!attributesOnly) node.AttributeHandles = 0;
+            else if (node.AttributeHandles > 0) node.AttributeHandles++;
+            return node;
+        }
         bool dir = name.Length == 0 || entries[name].Directory;
-        return nodes[name] = new Node(name, dir) { LastWrite = name.Length == 0 ? 0 : entries[name].LastWrite };
+        return nodes[name] = new Node(name, dir)
+        {
+            LastWrite = name.Length == 0 ? 0 : entries[name].LastWrite,
+            AttributeHandles = attributesOnly ? 1 : 0
+        };
     }
 
     int OpenFile(string raw, uint access, out object n, out object d, out Info info, bool retryLength)
@@ -641,16 +665,18 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         info = default;
         string name = Resolve(raw);
         if (name == null || name.Length > 0 && !entries.ContainsKey(name)) return STATUS_OBJECT_NAME_NOT_FOUND;
-        var node = GetNode(name);
+        // ACL and attribute queries use the volume descriptor and listing.
+        // Any additional right (including ReadData) needs the normal open.
+        const uint metadata = (uint)(FileSystemRights.ReadAttributes | FileSystemRights.ReadExtendedAttributes |
+            FileSystemRights.ReadPermissions | FileSystemRights.Synchronize);
+        bool attributesOnly = access != 0 && (access & ~metadata) == 0 && !Offline &&
+            name.Length != 0 && !entries[name].Directory && !local.Contains(name);
+        var node = GetNode(name, attributesOnly);
         bool dir = node.Directory;
         n = node;
         if (!dir)
         {
-            // ACL and attribute queries use the volume descriptor and listing.
-            // Any additional right (including ReadData) needs the normal open.
-            const uint metadata = (uint)(FileSystemRights.ReadAttributes | FileSystemRights.ReadExtendedAttributes |
-                FileSystemRights.ReadPermissions | FileSystemRights.Synchronize);
-            if (access != 0 && (access & ~metadata) == 0 && !Offline && !local.Contains(name) && node.Preview == null)
+            if (attributesOnly && node.Preview == null)
             {
                 d = new AttributesOnly(entries[name].Size);
                 return GetFileInfo(n, d, out info);
@@ -1224,6 +1250,12 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     }
     public override void Close(object n, object d)
     {
+        if (d is AttributesOnly && n is Node { Linked: true, AttributeHandles: > 0 } attributes &&
+            --attributes.AttributeHandles == 0)
+        {
+            nodes.Remove(attributes.Name);
+            attributes.Linked = false;
+        }
         if (d is not FileStream file) return;
         // A rejected overwrite can close without Cleanup. Never seal a failed open.
         var node = (Node)n;

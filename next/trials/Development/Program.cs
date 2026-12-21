@@ -442,6 +442,24 @@ if (args.Length != 0 && args[0] is "--soak" or "--soak-reuse")
     CheckRemovedFolders(changes, reuse: args[0] == "--soak-reuse");
     return;
 }
+if (args is ["--verify-startup"])
+{
+    StartupChecks.Run();
+    return;
+}
+if (args is ["--large-list"])
+{
+    ListingChecks.Run();
+    return;
+}
+if (args.Length != 0 && args[0] == "--repeat-queue")
+{
+    int rounds = 100;
+    if (args.Length > 2 || args.Length == 2 && (!int.TryParse(args[1], out rounds) || rounds < 1))
+        throw new ArgumentException("Expected a positive queue test count");
+    await QueuedReadChecks.Repeat(rounds);
+    return;
+}
 if (args is ["--verify-queue"])
 {
     await QueuedReadChecks.Run();

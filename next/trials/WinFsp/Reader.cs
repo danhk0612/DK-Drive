@@ -97,8 +97,10 @@ sealed class Reader(int port, string token) : IDisposable
         {
             if (item.ValueKind != JsonValueKind.Object ||
                 !item.TryGetProperty("Name", out var name) || name.ValueKind != JsonValueKind.String ||
-                !item.TryGetProperty("Path", out var path) || path.ValueKind != JsonValueKind.String ||
-                prefix + name.GetString() != path.GetString() || MountPlan.AmbiguousWindowsName(name.GetString()) ||
+                !item.TryGetProperty("Path", out var path) || path.ValueKind != JsonValueKind.String)
+                throw new IOException("Invalid remote listing entry");
+            string leaf = name.GetString();
+            if (!path.ValueEquals(prefix.Length == 0 ? leaf : prefix + leaf) || MountPlan.AmbiguousWindowsName(leaf) ||
                 !item.TryGetProperty("IsDir", out var dir) || dir.ValueKind is not (JsonValueKind.True or JsonValueKind.False) ||
                 !item.TryGetProperty("Size", out var size) || size.ValueKind != JsonValueKind.Number ||
                 !size.TryGetInt64(out long length) || (!dir.GetBoolean() && length < 0))
@@ -107,7 +109,7 @@ sealed class Reader(int port, string token) : IDisposable
             if (item.TryGetProperty("ModTime", out var stamp) && stamp.ValueKind == JsonValueKind.String &&
                 stamp.TryGetDateTimeOffset(out var time) && time.UtcDateTime >= DateTime.FromFileTimeUtc(0))
                 modified = (ulong)time.UtcDateTime.ToFileTimeUtc();
-            entries[index++] = new Entry(name.GetString(), dir.GetBoolean(), dir.GetBoolean() ? 0 : length, modified);
+            entries[index++] = new Entry(leaf, dir.GetBoolean(), dir.GetBoolean() ? 0 : length, modified);
         }
         return entries;
     }

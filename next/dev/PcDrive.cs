@@ -69,6 +69,7 @@ sealed class PcDrive : IDisposable
     internal const string IdleStatus = "PC 편집 모드 · 서버 미전송";
 
     readonly Action reportTimeout;
+    bool startupTimedOut;
 
     public PcDrive(MountPlan plan, Profile p, ProcessStartInfo cmd, Action reportTimeout)
     {
@@ -128,7 +129,7 @@ sealed class PcDrive : IDisposable
         cmd.Environment["RCLONE_PASS"] = token;
     }
 
-    public void Attach(int control)
+    internal void PrepareVolume(int control, Func<string, CancellationToken, Entry[]> listRemote)
     {
         string state = plan.CachePath(profile);
         RecoveryItem.CheckWorkPath(plan.Root, state);
@@ -139,7 +140,7 @@ sealed class PcDrive : IDisposable
         var history = Area("history");
         Area("receipts");
         reader = new Reader(control, token) { VerifyDownloads = true };
-        Entry[] List(string dir) => Read(cancel => reader.ListRemote(dir, remote, control, controlToken, cancel));
+        Entry[] List(string dir) => Read(cancel => listRemote(dir, cancel));
         Downloaded Fetch(string name, long size, CancellationToken refresh) => Read(cancel =>
         {
             string path = Receipts.Child(reads, Guid.NewGuid().ToString("N"));
@@ -168,10 +169,18 @@ sealed class PcDrive : IDisposable
         volume.CountExistingCopies(reads, Area("preview"));
         if (ResumeItems != null) volume.RestoreLocal(ResumeItems);
         try { volume.LoadRoot(); }
+        // LoadRoot maps all listing failures to IOException. Only a timeout
+        // reported by this session qualifies for the connection retry budget.
+        catch (IOException) when (startupTimedOut) { throw new NetworkUnavailable(); }
         catch (IOException e) { throw new IOException("시작 폴더와 접근 권한, Windows 파일 이름 호환성을 확인하세요.", e); }
         // The server lookup may have stalled since the user chose to resume.
         CheckPending(state);
-        var candidate = new FileSystemHost(volume)
+    }
+
+    public void Attach(int control)
+    {
+        PrepareVolume(control, (dir, cancel) => reader!.ListRemote(dir, remote, control, controlToken, cancel));
+        var candidate = new FileSystemHost(volume!)
         {
             SectorSize = 512, SectorsPerAllocationUnit = 8, FileInfoTimeout = 0,
             CasePreservedNames = true, FlushAndPurgeOnCleanup = true, FileSystemName = "DK-Drive"
@@ -201,7 +210,11 @@ sealed class PcDrive : IDisposable
             active = readSession;
             readSession = null;
             volume?.RequestRefresh();
-            if (expired.HasValue) reportTimeout();
+            if (expired.HasValue)
+            {
+                if (!Attached) startupTimedOut = true;
+                reportTimeout();
+            }
         }
         // Cancellation callbacks may complete a Windows read. Never run
         // them under the lock used to acquire the next session's token.
@@ -349,13 +362,17 @@ sealed class PcDrive : IDisposable
         {
             // Equal SFTP timestamps and lengths do not prove equal contents.
             // Only signal this case after reading actual bytes.
-            if (observations.TryGetValue(entry.Name, out var prior) && prior.Entry == entry && prior.Hash != hash)
+            if (observations.TryGetValue(entry.Name, out var prior) && prior.Entry == entry)
+            {
+                // Keep sharing the original hash when a new download agrees.
+                if (prior.Hash == hash) return;
                 ReportChanges([new()
                 {
                     FileName = @"\" + entry.Name,
                     Action = Fsp.Interop.NotifyAction.Modified,
                     Filter = Fsp.Interop.NotifyFilter.ChangeLastWrite
                 }]);
+            }
             observations[entry.Name] = (entry, hash);
         }
 

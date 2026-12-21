@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using DKDrive;
 
 static class QueuedReadChecks
@@ -11,6 +14,169 @@ static class QueuedReadChecks
     {
         await CheckQueue(false);
         await CheckQueue(true);
+    }
+
+    public static async Task Repeat(int rounds)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rounds);
+        var temp = Directory.CreateTempSubdirectory("dk-queue-repeat-");
+        using var work = new BlockingCollection<Action>();
+        using var full = new CountdownEvent(4);
+        using var waiting = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        // Fixed workers keep thread creation out of the measured queue lifecycle.
+        var workers = Enumerable.Range(0, 5).Select(_ => Task.Factory.StartNew(() =>
+        {
+            foreach (var run in work.GetConsumingEnumerable()) run();
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+        try
+        {
+            var watchdog = TimeSpan.FromSeconds(30);
+            var profile = new Profile { DirTime = 120 };
+            int requested = 0, misdirected = 0, handles = 0, reads = 0, resumedFetches = 0;
+            long queuedAt = 0;
+            CancellationToken before = default, after = default;
+            byte expected = 0;
+            var fs = new PcDrive.EditVolume(temp.CreateSubdirectory("stage").FullName,
+                temp.CreateSubdirectory("history").FullName, new Receipts(temp.FullName, profile.Id),
+                _ => Enumerable.Range(0, 5).Select(i => new Entry($"{i}", false, 1)).ToArray(),
+                (_, _, _) => throw new IOException("unexpected disk read"), profile)
+            {
+                ReportChanges = _ => { },
+                ReadToken = () =>
+                {
+                    var token = release.IsSet ? after : before;
+                    if (Interlocked.Increment(ref requested) == 5)
+                    {
+                        queuedAt = Stopwatch.GetTimestamp();
+                        waiting.Set();
+                    }
+                    return token;
+                },
+                FetchInSession = (name, _, token) =>
+                {
+                    if (token == before && name != "4" && !release.IsSet)
+                    {
+                        full.Signal();
+                        Check(release.Wait(watchdog), "blocked queue");
+                        return [0]; // Obsolete response, never valid in the resumed session.
+                    }
+                    if (token != after || !release.IsSet) Interlocked.Increment(ref misdirected);
+                    Interlocked.Increment(ref resumedFetches);
+                    return [expected];
+                }
+            };
+            fs.LoadRoot();
+
+            Task<(int Status, long End)> Open(int index)
+            {
+                var result = new TaskCompletionSource<(int, long)>(TaskCreationOptions.RunContinuationsAsynchronously);
+                work.Add(() =>
+                {
+                    try
+                    {
+                        int status = fs.Open($@"\{index}", 0, 1, out var node, out var handle, out _, out _);
+                        if (status == 0)
+                        {
+                            Interlocked.Increment(ref handles);
+                            var buffer = Marshal.AllocHGlobal(1);
+                            try
+                            {
+                                Check(fs.Read(node, handle, buffer, 0, 1, out uint count) == 0 && count == 1 &&
+                                    Marshal.ReadByte(buffer) == expected, "resumed read returned stale bytes");
+                                Interlocked.Increment(ref reads);
+                            }
+                            finally
+                            {
+                                Marshal.FreeHGlobal(buffer);
+                                fs.Close(node, handle);
+                                Interlocked.Decrement(ref handles);
+                            }
+                        }
+                        result.SetResult((status, Stopwatch.GetTimestamp()));
+                    }
+                    catch (Exception e) { result.SetException(e); }
+                });
+                return result.Task;
+            }
+
+            using var process = Process.GetCurrentProcess();
+            int ProcessHandles()
+            {
+                process.Refresh();
+                return process.HandleCount;
+            }
+            int baseline = 0, midpoint = 0;
+            var queued = new double[rounds];
+            var cancellation = new double[rounds];
+            var recovery = new double[rounds];
+            // Warm up the callbacks and timer before sampling process handles.
+            for (int round = -2; round < rounds; round++)
+            {
+                if (round == 0)
+                {
+                    reads = 0;
+                    baseline = ProcessHandles();
+                }
+                using var oldSession = new CancellationTokenSource();
+                using var newSession = new CancellationTokenSource();
+                before = oldSession.Token;
+                after = newSession.Token;
+                requested = resumedFetches = 0;
+                expected = (byte)(1 + (round + 2L) % 255);
+                full.Reset();
+                waiting.Reset();
+                release.Reset();
+                fs.RefreshListing();
+                var active = Enumerable.Range(0, 4).Select(Open).ToArray();
+                Check(full.Wait(watchdog), "four slots unavailable");
+                var fifth = Open(4);
+                Check(waiting.Wait(watchdog), "fifth read did not queue");
+                fs.RefreshListing();
+                long cancelAt = Stopwatch.GetTimestamp();
+                oldSession.Cancel();
+                var failed = await fifth.WaitAsync(watchdog);
+                Check(failed.Status < 0 && resumedFetches == 0, "queued read missed cancellation");
+                long resumeAt = Stopwatch.GetTimestamp();
+                release.Set();
+                var reopened = await Open(4).WaitAsync(watchdog);
+                var completed = await Task.WhenAll(active).WaitAsync(watchdog);
+                Check(reopened.Status == 0 && completed.All(x => x.Status == 0), "resume failed");
+                Check(misdirected == 0 && resumedFetches == 5, "wrong session or duplicate download");
+                Check(handles == 0, "read handle retained");
+                if (round < 0) continue;
+                if (round == (rounds - 1) / 2) midpoint = ProcessHandles();
+                // The queue interval includes cancellation. Resume ends when the
+                // formerly queued file has reopened, returned fresh bytes and closed.
+                queued[round] = Stopwatch.GetElapsedTime(queuedAt, failed.End).TotalMilliseconds;
+                cancellation[round] = Stopwatch.GetElapsedTime(cancelAt, failed.End).TotalMilliseconds;
+                recovery[round] = Stopwatch.GetElapsedTime(resumeAt, reopened.End).TotalMilliseconds;
+            }
+            Check(fs.TryReserveReconnect(), "volume retained a pending callback or open file");
+            int end = ProcessHandles();
+            Console.WriteLine($"PASS queue rounds={rounds} reads={reads} misdirected={misdirected} " +
+                $"openFiles={handles} processHandles(start/mid/end)={baseline}/{midpoint}/{end}");
+            Report("queue", queued);
+            Report("cancel", cancellation);
+            Report("resume", recovery);
+        }
+        finally
+        {
+            release.Set();
+            work.CompleteAdding();
+            await Task.WhenAll(workers);
+            temp.Delete(true);
+        }
+    }
+
+    static void Report(string operation, double[] values)
+    {
+        Array.Sort(values);
+        int n = values.Length;
+        double median = (values[(n - 1) / 2] + values[n / 2]) / 2;
+        double p95 = values[(int)Math.Ceiling(0.95 * n) - 1];
+        Console.WriteLine(FormattableString.Invariant(
+            $"{operation} ms median={median:F3} p95={p95:F3} max={values[^1]:F3}"));
     }
 
     static async Task CheckQueue(bool reconnect)
