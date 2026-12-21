@@ -270,21 +270,10 @@ sealed class PcDrive : IDisposable
 
     public bool WatchDue => readSession != null && volume?.WatchDue == true;
 
-    // Re-enter through Windows so listing state stays on the dispatcher.
-    // The UI keeps the mount busy while this refresh is in progress.
     public Task<bool> RefreshOpenDirectories() => Task.Run(() =>
     {
-        if (volume == null) return false;
-        foreach (string path in volume.OpenDirectories())
-        {
-            if (readSession == null) return false;
-            try { _ = Directory.EnumerateFileSystemEntries(profile.Drive + path).FirstOrDefault(); }
-            catch (DirectoryNotFoundException) { } // previously watched folder removed
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
-            // The first lookup consumes RequestRefresh and clears a prior outage.
-            if (volume.Offline) return false;
-        }
-        return true;
+        try { return volume != null && volume.PollDirectories(CurrentReadToken()); }
+        catch (IOException) { return false; }
     });
 
     // Serialize batches outside filesystem callbacks. A rename may already
@@ -378,8 +367,24 @@ sealed class PcDrive : IDisposable
 
         protected override void RemovedDescendant(string name)
         {
-            snapshots.Remove(name);
+            ForgetSnapshots(name);
             observations.Remove(name);
+        }
+
+        // An outage can retire the directory cache before a later successful
+        // listing confirms removal. Walk the last known snapshots in that case.
+        void ForgetSnapshots(string dir)
+        {
+            if (!snapshots.Remove(dir, out var previous)) return;
+            var pending = new Stack<Dictionary<string, Entry>>();
+            pending.Push(previous);
+            while (pending.TryPop(out var children))
+                foreach (var entry in children.Values)
+                {
+                    observations.Remove(entry.Name);
+                    if (entry.Directory && snapshots.Remove(entry.Name, out var nested))
+                        pending.Push(nested);
+                }
         }
 
         protected override void Listed(string dir, Dictionary<string, Entry> batch, HashSet<string> localNames)
@@ -413,7 +418,7 @@ sealed class PcDrive : IDisposable
                 }
                 observations.Remove(old.Name);
                 Add(old, Fsp.Interop.NotifyAction.Removed);
-                if (old.Directory) snapshots.Remove(name);
+                if (old.Directory) ForgetSnapshots(name);
             }
             foreach (var (name, current) in batch)
             {
@@ -601,20 +606,70 @@ sealed class PcDrive : IDisposable
                 {
                     // Reopening a cached folder must not restart its lifetime.
                     // Keep the earlier watch deadline if another folder renewed the cache.
-                    return !stopping && !DiskReadActive && directories.Count != 0 &&
+                    return !stopping && !quitPending && opening == 0 && !DiskReadActive && directories.Count != 0 &&
                         Environment.TickCount64 >= Math.Min(nextWatch, ListingDeadline);
                 }
                 finally { Monitor.Exit(gate); }
             }
         }
 
-        public string[] OpenDirectories()
+        internal bool PollDirectories(CancellationToken session = default)
         {
             lock (gate)
             {
-                long now = Environment.TickCount64;
-                nextWatch = ListingDeadline > now ? ListingDeadline : now + p.DirTime * 1000L;
-                return directories.Keys.ToArray();
+                if (stopping || quitPending || directories.Count == 0) return true;
+                if (session.IsCancellationRequested) return false;
+                BeginWatch();
+                nextWatch = ListingDeadline;
+                if (Offline) return false;
+                opening++;
+                try
+                {
+                    foreach (string path in directories.Keys.ToArray())
+                    {
+                        while (directories.ContainsKey(path) && PendingWatch(path) is string dir)
+                        {
+                            // A slow server must not hold up existing local
+                            // handles. Only the fetch runs outside the gate.
+                            long version = ListingGeneration;
+                            if (session.IsCancellationRequested) return false;
+                            if (!ReadCurrent(version))
+                            {
+                                nextWatch = Environment.TickCount64;
+                                return true;
+                            }
+                            Entry[]? listing;
+                            Monitor.Exit(gate);
+                            try { listing = FetchWatch(dir); }
+                            // Decoding a malformed JSON string can fail after parsing.
+                            catch (Exception e) when (ReadFailed(e) || e is UnauthorizedAccessException or InvalidOperationException)
+                            {
+                                listing = null;
+                            }
+                            finally { Monitor.Enter(gate); }
+                            if (session.IsCancellationRequested || Offline) return false;
+                            if (stopping || quitPending) return true;
+                            if (!ReadCurrent(version))
+                            {
+                                // Discard both stale errors and stale results.
+                                // Give other watched paths a turn even if a
+                                // foreground lookup renewed the listing.
+                                nextWatch = Environment.TickCount64;
+                                break;
+                            }
+                            if (!directories.ContainsKey(path) || PendingWatch(path) != dir) continue;
+                            if (listing == null)
+                            {
+                                ListingFailed();
+                                return false;
+                            }
+                            ApplyWatch(dir, listing);
+                        }
+                    }
+                    return true;
+                }
+                catch (IOException) { return false; }
+                finally { opening--; }
             }
         }
 

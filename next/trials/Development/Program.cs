@@ -442,6 +442,24 @@ if (args.Length != 0 && args[0] is "--soak" or "--soak-reuse")
     CheckRemovedFolders(changes, reuse: args[0] == "--soak-reuse");
     return;
 }
+if (args.Length != 0 && args[0] == "--soak-watch")
+{
+    int rounds = 2000;
+    if (args.Length > 2 || args.Length == 2 && (!int.TryParse(args[1], out rounds) || rounds < 1))
+        throw new ArgumentException("Expected a positive watch count");
+    WatchChecks.Repeat(rounds);
+    return;
+}
+if (args is ["--verify-watch"])
+{
+    WatchChecks.Run();
+    return;
+}
+if (args is ["--verify-offline-changes"])
+{
+    OfflineChangeChecks.Run();
+    return;
+}
 if (args is ["--verify-origins"])
 {
     OriginChecks.Run();

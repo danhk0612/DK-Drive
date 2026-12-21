@@ -361,8 +361,8 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         return data;
     }
 
-    // Only the host callbacks touch the maps. The control thread requests a new
-    // generation, so a directory enumeration already in progress keeps its snapshot.
+    // The development host serializes map access with the volume gate. A new
+    // generation leaves any directory enumeration in progress on its snapshot.
     long requested;
     long current;
     long generationId;
@@ -377,7 +377,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     protected bool ReadCurrent(long generation) =>
         generation == generationId && current == Interlocked.Read(ref requested);
     public bool Offline { get; private set; }
-    static bool ReadFailed(Exception e) => e is IOException or HttpRequestException or OperationCanceledException
+    protected static bool ReadFailed(Exception e) => e is IOException or HttpRequestException or OperationCanceledException
         or System.Xml.XmlException or System.Text.Json.JsonException;
 
     void CheckRefresh()
@@ -435,7 +435,9 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             {
                 if (remote.Remove(name) || childrenByFolder.ContainsKey(name)) pending.Push(name);
                 ForgetEntry(name);
-                RemovedDescendant(name);
+                // A failed listing retires cached bytes but proves no deletion.
+                // Keep the last confirmed change-detection evidence for resume.
+                if (!Offline) RemovedDescendant(name);
             }
         }
     }
@@ -472,18 +474,54 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             children.TrimExcess();
     }
 
-    void Load(string dir)
+#if WINFSP_DEV
+    protected long ListingGeneration => generationId;
+    protected void BeginWatch()
+    {
+        // One expiry check for this poll only. Ordinary callbacks still use
+        // their own lifetime, including zero, and may supersede this poll.
+        CheckRefresh();
+    }
+
+    // The handle's saved spelling may be obsolete. Revalidate the complete
+    // ancestry before each request and again after releasing the volume gate.
+    protected string PendingWatch(string path)
+    {
+        if (!loaded.Contains("")) return "";
+        if (path == @"\") return null;
+        var relative = path.AsSpan(1);
+        var names = entries.GetAlternateLookup<ReadOnlySpan<char>>();
+        foreach (var part in relative.Split('\\'))
+        {
+            if (!names.TryGetValue(relative[..part.End], out var entry) || !entry.Directory) return null;
+            if (loaded.Contains(entry.Name)) continue;
+            if (remote.Contains(entry.Name)) return entry.Name;
+            Load(entry.Name); // Only local edits remain under this parent.
+        }
+        return null;
+    }
+
+    protected Entry[] FetchWatch(string dir) => list(dir);
+    protected void ApplyWatch(string dir, Entry[] listing) => Load(dir, listing);
+#endif
+
+    protected void ListingFailed()
+    {
+        Offline = true;
+        loaded.Clear();
+    }
+
+    void Load(string dir, Entry[] received = null)
     {
         if (loaded.Contains(dir)) return;
         var batch = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
         if (!Offline && remote.Contains(dir))
         {
             Entry[] listing;
-            try { listing = list(dir); }
+            try { listing = received ?? list(dir); }
             catch (Exception e) when (ReadFailed(e))
             {
-                Offline = true;
-                loaded.Clear();
+                ListingFailed();
                 listing = [];
             }
             batch.EnsureCapacity(listing.Length);
