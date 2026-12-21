@@ -184,9 +184,10 @@ internal sealed class SftpPublishTrial
         string prefix = directory.TrimEnd('/') + "/.dk-" + entry.Id.ToString("N");
         bool Matches(string path, byte[] hash)
         {
-            if (!client.Exists(path) || ReadAccess(client, path) != (entry.NewFileAccess ?? entry.OriginalAccess)) return false;
+            var expected = entry.NewFileAccess ?? entry.OriginalAccess;
+            if (!client.Exists(path) || ReadAccess(client, path) != expected) return false;
             using var input = client.OpenRead(path);
-            return SHA256.HashData(input).SequenceEqual(hash);
+            return SHA256.HashData(input).SequenceEqual(hash) && client.Exists(path) && ReadAccess(client, path) == expected;
         }
         var backup = prefix + ".original";
         var upload = prefix + ".upload";
@@ -197,21 +198,44 @@ internal sealed class SftpPublishTrial
             if (!Matches(entry.Target, entry.Edited)) return Review.TargetChanged;
             return client.Exists(upload) ? Review.Unverified : Review.Published;
         }
-        if (!client.Exists(backup)) return Review.Unverified;
-        if (!Matches(backup, entry.Original)) return Review.BackupChanged;
-        if (client.Exists(entry.Target))
+        return RecheckExisting(entry.Target, upload, backup, restore, client.Exists,
+            path => Matches(path, entry.Original), path => Matches(path, entry.Edited),
+            () => CheckRename(client, directory.TrimEnd('/') + "/.dk-" + Guid.NewGuid().ToString("N")),
+            (from, to) => client.RenameFile(from, to, false));
+    }
+
+    internal static Review RecheckExisting(string target, string upload, string backup, bool restore,
+        Func<string, bool> exists, Func<string, bool> originalIntact, Func<string, bool> editedIntact,
+        Func<bool> checkRename, Action<string, string> rename)
+    {
+        if (!exists(backup)) return Review.Unverified;
+        if (!originalIntact(backup)) return Review.BackupChanged;
+        if (exists(target))
         {
-            if (!Matches(entry.Target, entry.Edited)) return Review.TargetChanged;
-            return client.Exists(upload) ? Review.Unverified : Review.Published;
+            if (!editedIntact(target)) return Review.TargetChanged;
+            if (exists(upload)) return Review.Unverified;
+            // A handle opened before the rename can still write to the backup
+            // while we hash the published file. Verify the old version last.
+            if (!originalIntact(backup)) return Review.BackupChanged;
+            return exists(target) && !exists(upload) ? Review.Published : Review.Unverified;
         }
-        if (!Matches(upload, entry.Edited)) return Review.Unverified;
-        if (!restore) return Review.CanRestore;
-        if (!CheckRename(client, directory.TrimEnd('/') + "/.dk-" + Guid.NewGuid().ToString("N")) ||
-            client.Exists(entry.Target) || !Matches(backup, entry.Original) || !Matches(upload, entry.Edited))
-            return Review.Unverified;
-        try { client.RenameFile(backup, entry.Target, false); }
-        catch (SshException) when (client.Exists(entry.Target)) { return Review.TargetChanged; }
-        return Matches(entry.Target, entry.Original) ? Review.Restored : Review.Unverified;
+
+        Review RecoveryState()
+        {
+            if (!editedIntact(upload)) return Review.Unverified;
+            if (!originalIntact(backup)) return Review.BackupChanged;
+            if (!exists(upload)) return Review.Unverified;
+            return exists(target) ? Review.TargetChanged : Review.CanRestore;
+        }
+
+        var state = RecoveryState();
+        if (!restore || state != Review.CanRestore) return state;
+        if (!checkRename() || exists(target)) return Review.Unverified;
+        state = RecoveryState();
+        if (state != Review.CanRestore) return state;
+        try { rename(backup, target); }
+        catch (SshException) when (exists(target)) { return Review.TargetChanged; }
+        return originalIntact(target) ? Review.Restored : Review.Unverified;
     }
 
     // Concurrent removal of disposable probes failed on the NAS. Serialize only

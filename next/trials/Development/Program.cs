@@ -37,11 +37,36 @@ static void CheckInterruptedSave(string mode)
             }
             finally { Marshal.FreeHGlobal(data); }
         }
-        void Create(string name)
+        void Create(string name, byte value = 77)
         {
             Check(fs.Create(name, 0, 3, 0, null, 0, out var n, out var d, out _, out _) == 0, "create");
-            try { Write(n, d, 77); fs.Cleanup(n, d, name, 0); }
+            try { Write(n, d, value); fs.Cleanup(n, d, name, 0); }
             finally { fs.Close(n, d); }
+        }
+        if (mode == "replace-guard")
+        {
+            // Direct callback only. Never issue File.Replace on a mounted drive here.
+            Create(path);
+            Create(draft, 88);
+            var original = File.ReadAllBytes(receipts.Record("report.txt"));
+            var replacement = File.ReadAllBytes(receipts.Record("draft.tmp"));
+            const uint reparse = 0x00200000, deleteAndWrite = 0x10002;
+            foreach (uint access in new[] { deleteAndWrite, deleteAndWrite | 0x100081u })
+            {
+                int status = fs.Open(path, reparse, access, out var n, out var d, out _, out _);
+                Check(status == Fsp.FileSystemBase.STATUS_ACCESS_DENIED && n == null && d == null,
+                    "unsafe open was not rejected before issuing a handle");
+            }
+            Check(fs.Open(path, 0, 1, out var reopened, out var handle, out _, out _) == 0, "reopen after rejected swap");
+            try { Check(((Stream)handle).ReadByte() == 77, "reopened wrong version"); }
+            finally { fs.Close(reopened, handle); }
+            Check(fs.BeginStop() && PcDrive.CanResume(plan, profile, Review()) &&
+                File.ReadAllBytes(stage + path) is [77] && File.ReadAllBytes(stage + draft) is [88] &&
+                File.ReadAllBytes(receipts.Record("report.txt")).SequenceEqual(original) &&
+                File.ReadAllBytes(receipts.Record("draft.tmp")).SequenceEqual(replacement),
+                "rejected open changed a file or recovery record");
+            Console.WriteLine("PASS replace guard rejects dangerous opens and preserves both files and receipts");
+            return;
         }
         if (mode == "renamed")
         {
@@ -481,6 +506,17 @@ if (args is ["--verify-origins"])
 if (args is ["--many-folders"])
 {
     FolderChecks.Run();
+    return;
+}
+if (args is ["--verify-replace-guard"])
+{
+    CheckInterruptedSave("replace-guard");
+    return;
+}
+if (args is ["--verify-recovery"])
+{
+    RecoveryChecks.Run();
+    await TransferChecks.Recovery();
     return;
 }
 if (args is ["--verify-startup"])

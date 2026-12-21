@@ -73,6 +73,8 @@ sealed class PcDrive : IDisposable
 
     readonly Action reportTimeout;
     bool startupTimedOut;
+    internal sealed class RootRequestFailure(HttpRequestException cause)
+        : IOException("시작 폴더와 접근 권한, Windows 파일 이름 호환성을 확인하세요.", cause);
 
     public PcDrive(MountPlan plan, Profile p, ProcessStartInfo cmd, Action reportTimeout)
     {
@@ -143,7 +145,16 @@ sealed class PcDrive : IDisposable
         var history = Area("history");
         Area("receipts");
         reader = new Reader(control, token) { VerifyDownloads = true };
-        Entry[] List(string dir) => Read(cancel => listRemote(dir, cancel));
+        HttpRequestException? rootFailure = null;
+        Entry[] List(string dir) => Read(cancel =>
+        {
+            try { return listRemote(dir, cancel); }
+            catch (HttpRequestException e) when (!Attached && dir.Length == 0 && !cancel.IsCancellationRequested)
+            {
+                rootFailure = e;
+                throw;
+            }
+        });
         Downloaded Fetch(string name, long size, CancellationToken refresh) => Read(cancel =>
         {
             string path = Receipts.Child(reads, Guid.NewGuid().ToString("N"));
@@ -173,9 +184,10 @@ sealed class PcDrive : IDisposable
         volume.CountExistingCopies(reads, Area("preview"));
         if (ResumeItems != null) volume.RestoreLocal(ResumeItems);
         try { volume.LoadRoot(); }
-        // LoadRoot maps all listing failures to IOException. Only a timeout
-        // reported by this session qualifies for the connection retry budget.
+        // LoadRoot maps all listing failures to IOException. Preserve only
+        // failures from this session's first remote request for classification.
         catch (IOException) when (startupTimedOut) { throw new NetworkUnavailable(); }
+        catch (IOException) when (rootFailure != null) { throw new RootRequestFailure(rootFailure); }
         catch (IOException e) { throw new IOException("시작 폴더와 접근 권한, Windows 파일 이름 호환성을 확인하세요.", e); }
         // The server lookup may have stalled since the user chose to resume.
         CheckPending(state);

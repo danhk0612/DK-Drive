@@ -123,14 +123,57 @@ sealed partial class MainWindow
 
     internal static long RetryDeadline(int attempt, long now) => now + Delays[attempt] * 1000L;
 
+    // Use the monitor's elapsed clock for both an exited process and a live
+    // mount awaiting a root check. A rejected Stop leaves both budgets intact.
+    internal readonly struct RetrySchedule(
+        Dictionary<Guid, (int Attempt, long? OnlineSince)> counts,
+        Dictionary<Guid, long> deadlines,
+        Dictionary<Guid, (long At, int Attempt)> checks)
+    {
+        internal string Reconnect(Guid id, long now)
+        {
+            int attempt = counts.GetValueOrDefault(id).Attempt;
+            if (attempt >= Delays.Length) return "재연결 실패 · 수동 연결 필요";
+            deadlines[id] = RetryDeadline(attempt, now);
+            counts[id] = (attempt + 1, null);
+            return $"{Delays[attempt]}초 후 재연결 ({attempt + 1}/{Delays.Length})";
+        }
+
+        internal string Recheck(Guid id, int attempt, long now, bool running, string? warning)
+        {
+            if (!running || warning != null || attempt >= Delays.Length)
+            {
+                checks.Remove(id);
+                return warning ?? "서버 응답 미확인 · 캐시 유지 · 새로 고침으로 다시 확인하세요.";
+            }
+            checks[id] = (RetryDeadline(attempt, now), attempt + 1);
+            return $"서버 응답 미확인 · 캐시 유지 · {Delays[attempt]}초 후 재확인 ({attempt + 1}/{Delays.Length})";
+        }
+
+        internal bool BeforeManualToggle(Guid id, bool starting)
+        {
+            if (!starting) return false;
+            counts.Remove(id);
+            return deadlines.Remove(id);
+        }
+
+        internal void Released(Guid id, bool requested)
+        {
+            checks.Remove(id);
+            if (requested)
+            {
+                counts.Remove(id);
+                deadlines.Remove(id);
+            }
+        }
+    }
+
+    RetrySchedule Retries => new(retryCount, retryAt, recheck);
+
     void Retry(Profile p)
     {
         if (!CanAttemptLogin(p) || rejectedCredentials.Contains(p.Id)) { Notice(p, "인증 대기"); return; }
-        int attempt = retryCount.GetValueOrDefault(p.Id).Attempt;
-        if (attempt >= Delays.Length) { Notice(p, "재연결 실패 · 수동 연결 필요"); return; }
-        retryAt[p.Id] = RetryDeadline(attempt, Environment.TickCount64);
-        retryCount[p.Id] = (attempt + 1, null);
-        Notice(p, $"{Delays[attempt]}초 후 재연결 ({attempt + 1}/{Delays.Length})");
+        Notice(p, Retries.Reconnect(p.Id, Environment.TickCount64));
     }
 
     void StartTray()
@@ -215,13 +258,11 @@ sealed partial class MainWindow
         if (mount.CredentialRejected) rejectedCredentials.Add(id);
         if (mount.HostKeyReview && profile.Protocol == "SFTP") pendingHostKeys.Add(id);
         mounts.Remove(id);
-        recheck.Remove(id);
+        Retries.Released(id, requested);
         online.Remove(id);
         mount.Dispose();
         if (requested)
         {
-            retryAt.Remove(id);
-            retryCount.Remove(id);
             Notice(profile, review.Contains(id) ? "복구 확인 필요" :
                 pendingHostKeys.Contains(id) ? "서버 지문 확인 필요" : "준비");
         }
@@ -377,16 +418,7 @@ sealed partial class MainWindow
             catch (Exception ex) when (ex is IOException or TimeoutException or UnauthorizedAccessException
                 or System.ComponentModel.Win32Exception) { }
         }
-        if (attempt < Delays.Length && mount.Running && mount.TrustFailure == null)
-        {
-            recheck[id] = (RetryDeadline(attempt, Environment.TickCount64), attempt + 1);
-            Notice(p, $"서버 응답 미확인 · 캐시 유지 · {Delays[attempt]}초 후 재확인 ({attempt + 1}/{Delays.Length})");
-        }
-        else
-        {
-            recheck.Remove(id);
-            Notice(p, mount.TrustFailure ?? "서버 응답 미확인 · 캐시 유지 · 새로 고침으로 다시 확인하세요.");
-        }
+        Notice(p, Retries.Recheck(id, attempt, Environment.TickCount64, mount.Running, mount.TrustFailure));
     }
 
     async void RefreshList(bool automatic = false, bool resumed = false)
@@ -548,12 +580,13 @@ sealed partial class MainWindow
         }
 #endif
         if (quitting || busy.Contains(p.Id)) return;
-        if (!automatic)
-        {
-            retryCount.Remove(p.Id);
-            if (retryAt.Remove(p.Id)) { Notice(p, "준비"); Render(); return; }
-        }
         bool starting = !mounts.ContainsKey(p.Id);
+        if (!automatic && Retries.BeforeManualToggle(p.Id, starting))
+        {
+            Notice(p, "준비");
+            Render();
+            return;
+        }
         bool checkKey = starting && p.Protocol == "SFTP" &&
             (pendingHostKeys.Contains(p.Id) || ActionText(p) == "지문 확인");
         if (checkKey && automatic)

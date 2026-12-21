@@ -8,6 +8,11 @@ using DKDrive;
 // same timestamp and length, and differ in just one byte in the middle.
 static class TransferChecks
 {
+    internal static async Task Recovery()
+    {
+        foreach (int size in new[] { 65536, 65537 }) await Check(size, "recovery");
+    }
+
     internal static async Task Run()
     {
         foreach (int size in new[] { 65536, 65537 })
@@ -29,7 +34,7 @@ static class TransferChecks
         bool parallel = mode.StartsWith("parallel-");
         var peer = new byte[size == 65536 ? 65537 : 65536];
         peer[peer.Length / 2] = 93;
-        int requests = parallel ? 6 : mode is "retry" or "changing" or "disconnect" ? 4 : 2;
+        int requests = parallel || mode == "recovery" ? 6 : mode is "retry" or "changing" or "disconnect" ? 4 : 2;
         var targets = new Dictionary<string, string>();
         int gets = 0;
         long sent = 0;
@@ -56,8 +61,8 @@ static class TransferChecks
             for (int i = 0; i < requests; i++)
             {
                 using var client = await server.AcceptTcpClientAsync(timeout.Token);
-                bool interrupt = i == 1 && mode is "cancel" or "disconnect";
-                bool stale = mode == "changing" && i % 2 == 0 || mode == "retry" && i == 0;
+                bool interrupt = mode == "recovery" ? i == 3 : i == 1 && mode is "cancel" or "disconnect";
+                bool stale = mode == "recovery" ? i < 4 : mode == "changing" && i % 2 == 0 || mode == "retry" && i == 0;
                 await Reply(client, "object", stale ? previous : current, interrupt);
                 if (interrupt && mode == "cancel") cancel.Cancel();
             }
@@ -93,6 +98,37 @@ static class TransferChecks
                     if (!hash.SequenceEqual(SHA256.HashData(expected))) throw new IOException("stale contents");
                 }
                 finally { fs.Close(node, handle); }
+            }
+
+            async Task Recover()
+            {
+                var serving = Serve();
+                if (fs.Create(@"\edit", 0, 3, 0, null, 0, out var local, out var writer, out _, out _) != 0)
+                    throw new IOException("create local edit");
+                try
+                {
+                    if (fs.SetFileSize(local, writer, 7, false, out _) != 0) throw new IOException("local resize");
+                    fs.Cleanup(local, writer, @"\edit", 0);
+                }
+                finally { fs.Close(local, writer); }
+                string edit = Path.Combine(stage, "edit");
+                var saved = File.ReadAllBytes(edit);
+                if (saved.Length != 7 || fs.Open(@"\object", 0, 1, out var old, out var prior, out _, out _) != 0)
+                    throw new IOException("initial read");
+                try
+                {
+                    fs.RefreshListing();
+                    if (fs.Open(@"\object", 0, 1, out _, out var partial, out _, out _) >= 0 || partial != null)
+                        throw new IOException("truncated verification accepted");
+                    fs.RefreshListing();
+                    if (fs.Open(@"\object", 0, 1, out var node, out var handle, out _, out _) != 0)
+                        throw new IOException("recovery read");
+                    Verify(node, handle, current);
+                    await serving;
+                    if (!fs.Edited || !saved.SequenceEqual(File.ReadAllBytes(edit)))
+                        throw new IOException("local edit changed across recovery");
+                }
+                finally { Verify(old, prior, previous); }
             }
 
             async Task Single()
@@ -168,12 +204,14 @@ static class TransferChecks
             try
             {
                 if (parallel) await Concurrent();
+                else if (mode == "recovery") await Recover();
                 else await Single();
                 if (gets != requests || server.Pending()) throw new IOException("unexpected GET count");
                 long expected = mode switch
                 {
                     "cancel" => size + 1,
                     "disconnect" => 3 * size + 1,
+                    "recovery" => 5 * size + 1,
                     _ when parallel => size + 1 + 4 * peer.Length,
                     _ => requests * size
                 };
@@ -184,7 +222,7 @@ static class TransferChecks
                 timeout.Cancel();
                 fs.ReleaseReads();
             }
-            if (Directory.EnumerateFiles(reads).Any() || Directory.EnumerateFiles(stage).Any())
+            if (Directory.EnumerateFiles(reads).Any() || Directory.EnumerateFiles(stage).Count() != (mode == "recovery" ? 1 : 0))
                 throw new IOException("read or edit left behind");
             Console.WriteLine($"PASS verified transfer {mode}, size={size}, GETs={gets}, bodyBytes={sent}");
         }

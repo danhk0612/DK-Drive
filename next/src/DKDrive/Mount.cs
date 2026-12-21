@@ -122,12 +122,18 @@ sealed partial class Mount : IDisposable
 
     void ClassifyFailure(string line, bool rootListing = false)
     {
-        if (line.Contains("connection refused") || line.Contains("i/o timeout") || line.Contains("no such host") ||
-            line.Contains("network is unreachable") || line.Contains("connectex:") || line.Contains("connection reset") ||
-            line.Contains("connection lost", StringComparison.OrdinalIgnoreCase) || line.Contains("forcibly closed"))
+        bool Has(string message) => line.Contains(message, StringComparison.OrdinalIgnoreCase);
+        // A remote path may itself contain ": ". Skip it for network hints,
+        // without concealing an earlier trust failure in an ambiguous message.
+        const string marker = "ERROR : ";
+        int prefix = line.IndexOf(marker, StringComparison.Ordinal);
+        int body = prefix < 0 ? -1 : line.IndexOf(": Failed to ", prefix + marker.Length, StringComparison.OrdinalIgnoreCase);
+        bool Network(string text) => line.AsSpan(body < 0 ? 0 : body + 2).Contains(text, StringComparison.OrdinalIgnoreCase);
+        if (Network("connection refused") || Network("i/o timeout") || Network("no such host") ||
+            Network("network is unreachable") || Network("connectex:") || Network("connection reset") ||
+            Network("connection lost") || Network("forcibly closed"))
             ReportNetworkFailure();
         const string folderDenied = "접근이 거부되었습니다. 계정의 폴더 권한을 확인하세요.";
-        bool Has(string message) => line.Contains(message, StringComparison.OrdinalIgnoreCase);
         if (Has("knownhosts: key mismatch"))
             ReportTrustFailure("등록한 서버 지문과 다릅니다. 연결을 중지했습니다. 관리자에게 확인하세요.", KeyWarning.Mismatch);
         else if (Has("knownhosts:") || Has("no common algorithm for host key") ||
@@ -210,6 +216,7 @@ sealed partial class Mount : IDisposable
         State = Phase.Starting;
         process.StartInfo = cmd;
         process.ErrorDataReceived += ReadError;
+        Task? exited = null;
         var auth = Encoding.UTF8.GetBytes("dk:" + cmd.Environment["RCLONE_RC_PASS"]);
         rc.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(auth));
         try
@@ -225,7 +232,7 @@ sealed partial class Mount : IDisposable
             process.BeginErrorReadLine();
             process.BeginOutputReadLine();
             cmd.Environment.Clear();
-            var exited = process.WaitForExitAsync();
+            exited = process.WaitForExitAsync();
             int index = OptionIndex(cmd, "--contimeout");
             int seconds = index >= 0 ? int.Parse(cmd.ArgumentList[index + 1].TrimEnd('s')) : 60;
             var deadline = Task.Delay(TimeSpan.FromSeconds(seconds + 5));
@@ -259,18 +266,31 @@ sealed partial class Mount : IDisposable
 #if WINFSP_DEV
             pc?.Dispose();
 #endif
-            if (Running)
-            {
-                process.Kill();
-                await process.WaitForExitAsync();
-            }
-#if WINFSP_DEV
-            if (pc != null && TrustFailure != null) throw new IOException(Failure, error);
-#endif
-            if (error is (TimeoutException or NetworkUnavailable) && TrustFailure != null)
-                throw new IOException(Failure, error);
+            if (Running) process.Kill();
+            exited ??= started ? process.WaitForExitAsync() : Task.CompletedTask;
+            if (await StartupFailure(error, exited) is IOException failure) throw failure;
             throw;
         }
+    }
+
+    internal async Task<IOException?> StartupFailure(Exception error, Task exited)
+    {
+        // HasExited can become true before the final stderr callbacks run.
+        // A late login or host key warning must win over a transport error.
+        await exited.ConfigureAwait(false);
+#if WINFSP_DEV
+        if (pc != null || error is PcDrive.RootRequestFailure)
+        {
+            if (TrustFailure is string warning) return new IOException(warning, error);
+            // A 5xx alone does not distinguish an outage from a backend rejection.
+            if (error is PcDrive.RootRequestFailure { InnerException: HttpRequestException request } &&
+                (request.HttpRequestError is HttpRequestError.ConnectionError or HttpRequestError.ResponseEnded ||
+                 (int?)request.StatusCode >= 500 && NetworkFailure))
+                return new NetworkUnavailable();
+        }
+#endif
+        return error is (TimeoutException or NetworkUnavailable) && TrustFailure != null
+            ? new IOException(Failure, error) : null;
     }
 
     static readonly JsonDocumentOptions RcJson = new() { AllowDuplicateProperties = false };
