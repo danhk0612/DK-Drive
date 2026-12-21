@@ -326,7 +326,7 @@ sealed class PcDrive : IDisposable
         reader?.Dispose();
     }
 
-    sealed class EditVolume(string stage, string history, Receipts receipts, Func<string, Entry[]> list,
+    internal sealed class EditVolume(string stage, string history, Receipts receipts, Func<string, Entry[]> list,
         Func<string, long, CancellationToken, Downloaded> fetch, Profile p) : TrialDrive(stage, "", history, receipts, list,
             (name, size) => fetch(name, size, CancellationToken.None),
             _ => throw new IOException("PC 편집 연결에서 서버 폴더 생성은 지원하지 않습니다."),

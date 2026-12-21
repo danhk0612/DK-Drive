@@ -4,6 +4,21 @@ Windows x64, .NET 10 Desktop, 설치된 WinFsp와 일반판의 검증된 `%LOCAL
 저장소 루트에서 `dotnet build next/dev/DKDrive.Development.csproj -c Release`로 빌드한다.
 이 프로젝트는 일반 솔루션에 포함되지 않는다. 프로그램 이름은 DK-Drive이며 창 제목에 개발판이 표시된다.
 
+## 마운트 없이 저장과 복구 확인
+
+저장소 루트에서 아래 명령으로 [개발판 전용 검사](../trials/Development/Program.cs)를 실행한다. 기존 개발판의 WinFsp 파일 처리 코드를 임시 폴더에서 직접 호출한다. 서버, 드라이브 문자, rclone 프로세스와 사용자 프로필이 필요하지 않다. Windows와 설치된 WinFsp DLL은 필요하다.
+
+```powershell
+dotnet run --project next/trials/Development/Development.csproj -c Release
+```
+
+- 같은 크기와 시각의 변경, 메모리와 디스크 캐시 전환, 빈 파일과 재확장 과정에서 기존 핸들의 내용과 다시 연 내용을 대조한다.
+- 쓰기용 파일을 내려받는 중에는 교체와 종료를 보류한다. 다운로드와 핸들 정리 후에는 교체가 가능해야 한다.
+- 새 볼륨에서 PC 편집본을 다시 연다. 이전 사본을 만들 공간이 1바이트 부족하면 두 파일 모두 그대로 남아야 한다.
+- 파일 이동 후 저장 기록을 확정하기 직전에 중단한다. 이전 확인본과 미확인본을 별도 파일로 내보낸 뒤에도 편집 재개는 보류돼야 한다.
+
+[공유 파일 처리 코드 검사](../trials/WinFsp/README.md)도 별도로 실행한다. 두 검사 모두 실제 Windows `File.Replace` 호환성을 판정하지 않는다.
+
 ## 시험 순서
 
 1. 일반판에서 사용하지 않는 문자를 선택하고 SFTP 시험 폴더만 새로 등록한다. 개발판은 `%LOCALAPPDATA%\DK-Drive\Next-Development`에 프로필, 신뢰 정보와 캐시를 별도로 저장한다.
