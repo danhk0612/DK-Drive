@@ -1,0 +1,1072 @@
+using Fsp;
+using Info = Fsp.Interop.FileInfo;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Security.Cryptography;
+using System.Runtime.InteropServices;
+using DKDrive;
+
+// The host dispatches synchronously. The development host disables remote mutations.
+class TrialDrive(string stage, string prefix, string history, Receipts receipts,
+    Func<string, Entry[]> list, Func<string, long, Downloaded> fetch, Action<string> mkdir, Action invalidate,
+    long lifetimeMs, long historyLimit, bool readOnly = false) : FileSystemBase
+{
+    protected sealed record AttributesOnly(long Size);
+
+    sealed class Node(string name, bool directory)
+    {
+        public string Name = name;
+        public bool Directory = directory;
+        public ulong LastWrite;
+        public bool Dirty;
+        public long FlushedLength;
+        public void Changed()
+        {
+            Dirty = true;
+            LastWrite = (ulong)DateTime.UtcNow.ToFileTimeUtc();
+        }
+        public string Seed;
+        public string Preview;
+        public long OpenGeneration;
+        public readonly HashSet<FileStream> Writers = [];
+        public bool Linked = true;
+    }
+    readonly Dictionary<string, Entry> entries = new(StringComparer.OrdinalIgnoreCase);
+    // Retain membership across refreshes so Load can retire the previous
+    // children without scanning unrelated folders. Metadata stays in entries.
+    readonly Dictionary<string, HashSet<string>> childrenByFolder = new(StringComparer.OrdinalIgnoreCase);
+    HashSet<string> ChildNames(string dir)
+    {
+        if (!childrenByFolder.TryGetValue(dir, out var names))
+            childrenByFolder.Add(dir, names = new(StringComparer.OrdinalIgnoreCase));
+        return names;
+    }
+    readonly HashSet<string> loaded = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, Entry[]> listings = new(StringComparer.OrdinalIgnoreCase);
+    public int ListingBuilds { get; private set; }
+    sealed class Cursor(Entry[] items, int start)
+    {
+        public readonly Entry[] Items = items;
+        public int Index = start;
+    }
+    readonly Dictionary<string, Node> nodes = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, Downloaded> reads = new(StringComparer.OrdinalIgnoreCase);
+    // Retain immutable remote bytes for this listing generation only. Open
+    // descriptors keep their own reference across a refresh or replacement.
+    readonly Dictionary<string, byte[]> small = new(StringComparer.OrdinalIgnoreCase);
+    int retained;
+    int reservedBytes;
+    int reservedFiles;
+    public int MemoryHits { get; private set; }
+    void ForgetSmall(string name)
+    {
+        if (small.Remove(name, out var data)) retained -= data.Length;
+    }
+    // Evicting a cache file does not end an editor session. Keep evidence of
+    // which bytes were read. An ambiguous version must never permit publication.
+    readonly Dictionary<string, string> original = new(StringComparer.Ordinal);
+    public int MetadataRequests { get; private set; }
+    public Func<string, long, byte[]> FetchSmall { get; init; }
+    protected virtual byte[] ReadSmall(string name, long size, long generation) => FetchSmall(name, size);
+    protected virtual bool DiskReadActive => false;
+    internal Func<long> AvailableSpace { get; init; } = () => new DriveInfo(Path.GetPathRoot(stage)).AvailableFreeSpace;
+    // Only the development mount has a shared disk budget. Keep pending edits
+    // outside it so reducing the limit never makes recovery inaccessible.
+    internal long CacheLimit { get; init; } = long.MaxValue;
+    protected long DownloadingBytes { get; set; }
+    long temporary;
+    sealed class Allocation(long bytes)
+    {
+        public readonly long Bytes = bytes;
+        public int Handles;
+        public bool Deleted;
+    }
+    readonly Dictionary<string, Allocation> allocations = new(StringComparer.OrdinalIgnoreCase);
+    internal void CountExistingCopies(string readsFolder, string previewFolder)
+    {
+        temporary = checked(HistoryBytes(new DirectoryInfo(readsFolder)) +
+            HistoryBytes(new DirectoryInfo(previewFolder)));
+    }
+    void Track(string path, long size)
+    {
+        if (CacheLimit == long.MaxValue) return;
+        long bytes = Charge(size);
+        allocations.Add(path, new Allocation(bytes));
+        temporary = checked(temporary + bytes);
+    }
+    void ForgetCopy(string path)
+    {
+        if (allocations.Remove(path, out var allocation)) temporary -= allocation.Bytes;
+    }
+    bool Fits(long bytes, int copies = 1)
+    {
+        long left = CacheLimit - used;
+        if (DownloadingBytes > left || bytes > (left - DownloadingBytes) / copies) return false;
+        long budget = left - DownloadingBytes - bytes * copies;
+        if (temporary <= budget) return true;
+
+        // A refresh invalidates every listing, but a removed folder may never
+        // be listed again. Reclaim only this session's unused read copies.
+        foreach (var (name, copy) in reads)
+        {
+            string path = copy.Path;
+            if (loaded.Contains(Parent(name)) || local.Contains(name) ||
+                !allocations.TryGetValue(path, out var allocation) || allocation.Handles != 0) continue;
+            Retire(path);
+            if (allocations.ContainsKey(path)) continue;
+            reads.Remove(name);
+            if (temporary <= budget) return true;
+        }
+        return false;
+    }
+    internal enum SpaceIssue { None, Cache, Disk }
+    enum Request { Read, Preview, Backup }
+    internal volatile SpaceIssue LastSpaceIssue;
+    string refusedName;
+    Request refusedRequest;
+    sealed class CacheFull() : IOException("캐시 한도를 초과합니다.", unchecked((int)0x80070070));
+    int Refuse(string name, Request request, SpaceIssue reason)
+    {
+        refusedName = name;
+        refusedRequest = request;
+        LastSpaceIssue = reason;
+        return STATUS_DISK_FULL;
+    }
+    void Accepted(string name, Request request)
+    {
+        if (refusedName != null && refusedRequest == request &&
+            StringComparer.OrdinalIgnoreCase.Equals(refusedName, name))
+        {
+            refusedName = null;
+            LastSpaceIssue = SpaceIssue.None;
+        }
+    }
+    protected void RequireSpace(long size, int copies = 1)
+    {
+        if (size < 0 || size > long.MaxValue - 4095 || Charge(size) > AvailableSpace() / copies)
+            throw new IOException("PC 저장 공간이 부족합니다.", unchecked((int)0x80070070));
+        if (!Fits(Charge(size), copies)) throw new CacheFull();
+    }
+
+    protected virtual Downloaded ReadDisk(string name, long size, int copies, Func<bool> needed)
+    {
+        RequireSpace(size, copies);
+        return fetch(name, size);
+    }
+    public volatile bool Failed;
+    protected virtual void Staged() { }
+#if WINFSP_DEV
+    internal void RestoreLocal(IEnumerable<RecoveryItem> items)
+    {
+        foreach (var item in items)
+        {
+            string name = item.Name;
+            using var file = item.OpenSource();
+            if (!entries.TryAdd(name, new Entry(name, false, file.Length, (ulong)File.GetLastWriteTimeUtc(file.SafeFileHandle).ToFileTimeUtc()))) throw new RecoveryChanged();
+            ChildNames(Parent(name)).Add(name);
+            original.Add(name, item.Receipt.Baseline);
+            local.Add(name);
+            for (var dir = Parent(name); dir.Length != 0; dir = Parent(dir))
+            {
+                if (entries.TryGetValue(dir, out var existing) && (!existing.Directory || existing.Name != dir))
+                    throw new RecoveryChanged();
+                if (entries.TryAdd(dir, new Entry(dir, true, 0))) ChildNames(Parent(dir)).Add(dir);
+            }
+        }
+        Staged();
+    }
+#endif
+    internal void LoadRoot()
+    {
+        Load("");
+        if (Offline) throw new IOException("SFTP 폴더를 읽지 못했습니다.");
+    }
+    // Called only after the dispatcher stops. Staged edits and history stay intact.
+    internal void ReleaseReads()
+    {
+        foreach (var file in reads.Values) Retire(file.Path);
+        reads.Clear();
+    }
+
+    string Disk(string name) => Receipts.Child(stage, name);
+    static string Parent(string name) => Path.GetDirectoryName(name) ?? "";
+    static readonly byte[] sd = Descriptor();
+    static byte[] Descriptor()
+    {
+        var sid = WindowsIdentity.GetCurrent().User.Value;
+        var acl = new RawSecurityDescriptor($"O:{sid}G:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)");
+        byte[] data = new byte[acl.BinaryLength];
+        acl.GetBinaryForm(data, 0);
+        return data;
+    }
+
+    // Only the host callbacks touch the maps. The control thread requests a new
+    // generation, so a directory enumeration already in progress keeps its snapshot.
+    long requested;
+    long current;
+    long generationId;
+    long nextCheck = Environment.TickCount64 + lifetimeMs;
+    protected long ListingDeadline => nextCheck;
+    readonly HashSet<string> local = new(StringComparer.OrdinalIgnoreCase);
+    // Only new names with no known server counterpart can disappear from
+    // the directory immediately after a PC move. Restored names are unknown.
+    readonly HashSet<string> localOnly = new(StringComparer.OrdinalIgnoreCase);
+    readonly HashSet<string> remote = new(StringComparer.OrdinalIgnoreCase) { "" };
+    public void RequestRefresh() => Interlocked.Increment(ref requested);
+    public bool Offline { get; private set; }
+    static bool ReadFailed(Exception e) => e is IOException or HttpRequestException or OperationCanceledException
+        or System.Xml.XmlException or System.Text.Json.JsonException;
+
+    void CheckRefresh()
+    {
+        long generation = Interlocked.Read(ref requested);
+        // A timer must not repeatedly invalidate a slower disk download.
+        // Explicit refresh and connection changes always take precedence.
+        if (current == generation && (DiskReadActive || Environment.TickCount64 < nextCheck)) return;
+        try
+        {
+            invalidate();
+            Offline = false;
+        }
+        catch (Exception e) when (ReadFailed(e)) { Offline = true; }
+        small.Clear();
+        retained = 0;
+        listings.Clear();
+        current = generation;
+        generationId++;
+        loaded.Clear();
+        nextCheck = Environment.TickCount64 + lifetimeMs;
+    }
+
+    protected virtual void Listed(string dir, Dictionary<string, Entry> batch, HashSet<string> localNames) { }
+
+    void CheckOrigins(string dir, Dictionary<string, Entry> batch)
+    {
+        int start = dir.Length == 0 ? 0 : dir.Length + 1;
+        var children = batch.GetAlternateLookup<ReadOnlySpan<char>>();
+        foreach (var (name, hash) in original)
+        {
+            if (hash == null || name.Length <= start || !name.StartsWith(dir, StringComparison.Ordinal) ||
+                (start != 0 && name[start - 1] != '\\') || local.Contains(name)) continue;
+            int end = name.IndexOf('\\', start);
+            var child = name.AsSpan(0, end < 0 ? name.Length : end);
+            if (!children.TryGetValue(child, out var next) || next.Directory != (end >= 0) ||
+                !child.SequenceEqual(next.Name.AsSpan())) original[name] = null;
+        }
+    }
+
+    void Load(string dir)
+    {
+        if (loaded.Contains(dir)) return;
+        var batch = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+        if (!Offline && remote.Contains(dir))
+        {
+            Entry[] listing;
+            try { listing = list(dir); }
+            catch (Exception e) when (ReadFailed(e))
+            {
+                Offline = true;
+                loaded.Clear();
+                listing = [];
+            }
+            foreach (var item in listing)
+            {
+                string leaf = item.Name;
+                if (MountPlan.AmbiguousWindowsName(leaf) || dir.Length == 0 && !leaf.StartsWith(prefix, StringComparison.Ordinal))
+                    throw new IOException("Invalid remote name");
+                string name = Path.Combine(dir, leaf);
+                if (!batch.TryAdd(name, item with { Name = name })) throw new IOException("Ambiguous names");
+            }
+        }
+
+        // Check the server listing before local edits mask missing ancestors.
+        // Existing edits keep their own baseline. An unedited path that went
+        // away must not lend its old hash to a new file with the same name.
+        if (!Offline && remote.Contains(dir)) CheckOrigins(dir, batch);
+
+        // Retain the entire path to a pending file, even when another client
+        // removed the parent or replaced it with a file. Never publish here.
+        var folders = batch.Values.Where(x => x.Directory).Select(x => x.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string path in local)
+        {
+            string child = path;
+            while (child.Length > 0 && Parent(child) != dir) child = Parent(child);
+            if (child.Length == 0) continue;
+            var existing = entries[child];
+            if (batch.TryGetValue(child, out var arrival))
+            {
+                localOnly.Remove(child);
+                if (arrival.Name != child) folders.Remove(child);
+            }
+            batch[child] = existing;
+            keep.Add(child);
+        }
+
+        // A disconnected session exposes only the local overlay. On the next
+        // refresh the server hierarchy is discovered again from the root.
+        var children = ChildNames(dir);
+        foreach (string old in children)
+        {
+            remote.Remove(old);
+            if (keep.Contains(old)) continue;
+            entries.Remove(old);
+            ForgetSmall(old);
+            if (reads.Remove(old, out var cached)) Retire(cached.Path);
+            if (nodes.Remove(old, out var node)) node.Linked = false;
+        }
+        children.Clear();
+        children.EnsureCapacity(batch.Count);
+        foreach (var child in batch.Values)
+        {
+            entries[child.Name] = child;
+            children.Add(child.Name);
+        }
+        if (!Offline && remote.Contains(dir)) Listed(dir, batch, keep);
+        remote.UnionWith(folders);
+        listings.Remove(dir);
+        loaded.Add(dir);
+        MetadataRequests++;
+    }
+
+    protected void Retire(string path)
+    {
+        // Each fetch owns a unique read-only cache file. Open handles allow
+        // delete sharing, and continue reading their original version.
+        try
+        {
+            File.Delete(path);
+            if (allocations.TryGetValue(path, out var allocation))
+            {
+                allocation.Deleted = true;
+                if (allocation.Handles == 0) ForgetCopy(path);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
+    string Resolve(string raw)
+    {
+        if (raw == @"\") return "";
+        if (!raw.StartsWith(@"\" + prefix, StringComparison.OrdinalIgnoreCase)) return null;
+        CheckRefresh();
+        // Reuse only validated names whose complete ancestry is still loaded.
+        // Old entries survive a refresh until their own parent is enumerated.
+        var paths = entries.GetAlternateLookup<ReadOnlySpan<char>>();
+        var relativePath = raw.AsSpan(1);
+        if (paths.TryGetValue(relativePath, out var known) && !local.Contains(known.Name))
+        {
+            var folders = loaded.GetAlternateLookup<ReadOnlySpan<char>>();
+            var parent = Path.GetDirectoryName(relativePath);
+            while (folders.Contains(parent))
+            {
+                if (parent.IsEmpty) return known.Name;
+                if (!paths.TryGetValue(parent, out var ancestor) || !ancestor.Directory) break;
+                parent = Path.GetDirectoryName(parent);
+            }
+        }
+        string[] parts = raw[1..].Split('\\');
+        if (parts.Any(MountPlan.AmbiguousWindowsName)) return null;
+        // Locally staged files already own their full path. Listing their
+        // remote parents would block an offline reopen on a network timeout.
+        string relative = raw[1..];
+        if (local.Contains(relative) && entries.TryGetValue(relative, out var staged) &&
+            File.Exists(Disk(staged.Name))) return staged.Name;
+        string dir = "";
+        for (int i = 0; i < parts.Length; i++)
+        {
+            Load(dir);
+            string name = Path.Combine(dir, parts[i]);
+            entries.TryGetValue(name, out var found);
+            if (i == parts.Length - 1) return found?.Name ?? name;
+            if (found?.Directory != true) return null;
+            dir = found.Name;
+        }
+        return null;
+    }
+
+    public override int ExceptionHandler(Exception ex)
+    {
+        Failed = true;
+        Console.Error.WriteLine($"callback {ex.GetType().Name} {ex.HResult:x}");
+        return STATUS_IO_DEVICE_ERROR;
+    }
+    public override int GetVolumeInfo(out Fsp.Interop.VolumeInfo v)
+    {
+        v = default;
+        v.TotalSize = 1UL << 30;
+        v.FreeSize = 1UL << 29;
+        return 0;
+    }
+    static Info Describe(bool directory, long size)
+    {
+        ulong length = directory ? 0 : checked((ulong)size);
+        return new Info { FileAttributes = directory ? 16u : 32u, FileSize = length, AllocationSize = (length + 4095) & ~4095UL };
+    }
+    public override bool ReadDirectoryEntry(object n, object d, string pattern, string marker, ref object context, out string leaf, out Info info)
+    {
+        string dir = ((Node)n).Name;
+        if (context == null)
+        {
+            CheckRefresh();
+            if (dir.Length != 0 && (Resolve(@"\" + dir) != dir ||
+                !entries.TryGetValue(dir, out var entry) || !entry.Directory))
+            {
+                leaf = null;
+                info = default;
+                return false;
+            }
+            Load(dir);
+            // Windows may resume the same directory many times with a marker.
+            // Keep each cursor on its immutable snapshot until the batch ends.
+            if (!listings.TryGetValue(dir, out var children))
+            {
+                children = ChildNames(dir).Select(name => entries[name])
+                    .OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+                listings[dir] = children;
+                ListingBuilds++;
+            }
+            int start = 0;
+            if (marker != null)
+            {
+                int end = children.Length;
+                while (start < end)
+                {
+                    int mid = start + (end - start) / 2;
+                    if (StringComparer.OrdinalIgnoreCase.Compare(Path.GetFileName(children[mid].Name), marker) <= 0)
+                        start = mid + 1;
+                    else end = mid;
+                }
+            }
+            context = new Cursor(children, start);
+        }
+        var it = (Cursor)context;
+        info = default;
+        leaf = null;
+        if (it.Index >= it.Items.Length) return false;
+        var e = it.Items[it.Index++];
+        leaf = Path.GetFileName(e.Name);
+        info = Describe(e.Directory, e.Size);
+        info.LastWriteTime = e.LastWrite;
+        return true;
+    }
+    public override int GetSecurityByName(string raw, out uint attrs, ref byte[] data)
+    {
+        attrs = 16;
+        string name = Resolve(raw);
+        if (name == null) return STATUS_OBJECT_NAME_NOT_FOUND;
+        if (name.Length != 0)
+        {
+            if (!entries.TryGetValue(name, out var e)) return Offline ? STATUS_DEVICE_NOT_READY : STATUS_OBJECT_NAME_NOT_FOUND;
+            attrs = e.Directory ? 16u : 32u;
+        }
+        if (data != null) data = sd;
+        return 0;
+    }
+    public override int GetSecurity(object n, object d, ref byte[] data) { data = sd; return 0; }
+    public override int Open(string raw, uint options, uint access, out object n, out object d, out Info info, out string normalized)
+    {
+        int status = OpenFile(raw, access, out n, out d, out info, true);
+        // Use the spelling from the listing for change notifications too.
+        // Otherwise WinFsp may report an upper-case alias to folder indexers.
+        normalized = status == 0 ? @"\" + ((Node)n).Name : null;
+        if (status == 0 && d is FileStream or byte[])
+            Accepted(((Node)n).Name, d is FileStream { CanWrite: true } ? Request.Preview : Request.Read);
+        return status;
+    }
+
+    protected virtual void Observed(Entry entry, string hash) { }
+
+    void RememberOrigin(string name, string hash)
+    {
+        Observed(entries[name], hash);
+        if (original.TryGetValue(name, out string previous) && previous != hash)
+            original[name] = null;
+        else original.TryAdd(name, hash);
+    }
+
+    int OpenFile(string raw, uint access, out object n, out object d, out Info info, bool retryLength)
+    {
+        n = d = null;
+        info = default;
+        string name = Resolve(raw);
+        if (name == null || name.Length > 0 && !entries.ContainsKey(name)) return STATUS_OBJECT_NAME_NOT_FOUND;
+        bool dir = name.Length == 0 || entries[name].Directory;
+        if (!nodes.TryGetValue(name, out var node))
+            nodes[name] = node = new Node(name, dir) { LastWrite = name.Length == 0 ? 0 : entries[name].LastWrite };
+        n = node;
+        if (!dir)
+        {
+            // ACL and attribute queries use the volume descriptor and listing.
+            // Any additional right (including ReadData) needs the normal open.
+            const uint metadata = (uint)(FileSystemRights.ReadAttributes | FileSystemRights.ReadExtendedAttributes |
+                FileSystemRights.ReadPermissions | FileSystemRights.Synchronize);
+            if (access != 0 && (access & ~metadata) == 0 && !Offline && !local.Contains(name) && node.Preview == null)
+            {
+                d = new AttributesOnly(entries[name].Size);
+                return GetFileInfo(n, d, out info);
+            }
+            bool write = (access & 6) != 0;
+            if (readOnly && write) return STATUS_ACCESS_DENIED;
+            if (!write && !Offline && !local.Contains(name) && small.TryGetValue(name, out var hit))
+            {
+                MemoryHits++;
+                d = hit;
+                return GetFileInfo(n, d, out info);
+            }
+            string path = Disk(name);
+            // Before the first mutation, all new handles share the writer's verified copy.
+            // Refresh can evict the memory seed while the writer is still open.
+            if (node.Preview != null) path = node.Preview;
+            else if (File.Exists(path))
+            {
+                // A file introduced outside this session is not a trusted edit.
+                if (!local.Contains(name)) return STATUS_IO_DEVICE_ERROR;
+            }
+            else
+            {
+                // Never substitute remote bytes for an unavailable pending edit.
+                if (Offline || local.Contains(name)) return STATUS_DEVICE_NOT_READY;
+                // A writer must start from the bytes previously shown to the user.
+                if (!reads.TryGetValue(name, out var cache) && !small.ContainsKey(name))
+                {
+                    long size = entries[name].Size;
+                    bool retain = !write && size is >= 0 and <= 65536 && small.Count + reservedFiles < 1024 && retained + reservedBytes + size <= 4 * 1024 * 1024;
+                    Downloaded copy;
+                    try
+                    {
+                        if (retain && FetchSmall != null)
+                        {
+                            long version = generationId;
+                            // Reserve before releasing the volume lock. Every successful
+                            // open needs its exact bytes to seed a later partial write.
+                            reservedFiles++;
+                            reservedBytes += (int)size;
+                            byte[] data;
+                            try { data = ReadSmall(name, size, version); }
+                            finally
+                            {
+                                reservedFiles--;
+                                reservedBytes -= (int)size;
+                            }
+                            // A concurrent refresh, replacement or writer invalidates
+                            // this result. Resolve the name again before showing bytes.
+                            if (!node.Linked || version != generationId || current != Interlocked.Read(ref requested) ||
+                                Offline || local.Contains(name) || reads.ContainsKey(name))
+                                return retryLength ? OpenFile(raw, access, out n, out d, out info, false) : STATUS_IO_DEVICE_ERROR;
+                            if (small.TryGetValue(name, out var shared))
+                            {
+                                d = shared;
+                                return GetFileInfo(n, d, out info);
+                            }
+                            if (data.LongLength != size) throw new Reader.LengthChanged();
+                            RememberOrigin(name, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)));
+                            small.Add(name, data);
+                            retained += data.Length;
+                            d = data;
+                            return GetFileInfo(n, d, out info);
+                        }
+                        long diskVersion = generationId;
+                        bool Needed() => node.Linked && node.Name == name && diskVersion == generationId &&
+                            current == Interlocked.Read(ref requested) &&
+                            !Offline && !local.Contains(name) && !reads.ContainsKey(name) && !small.ContainsKey(name);
+                        copy = ReadDisk(name, size, write ? 2 : 1, Needed);
+                        if (copy != null) Track(copy.Path, size);
+                        // The download owns a unique path until it joins reads.
+                        // A refresh or a competing open may have won the race.
+                        if (copy == null || !Needed())
+                        {
+                            if (copy != null) Retire(copy.Path);
+                            return retryLength ? OpenFile(raw, access, out n, out d, out info, false) : STATUS_IO_DEVICE_ERROR;
+                        }
+                    }
+                    catch (IOException e) when ((e.HResult & 0xffff) is 39 or 112)
+                    {
+                        return Refuse(name, write ? Request.Preview : Request.Read,
+                            e is CacheFull ? SpaceIssue.Cache : SpaceIssue.Disk);
+                    }
+                    catch (Reader.LengthChanged) when (retryLength)
+                    {
+                        // Retry the read only. No staged bytes or user writes exist yet.
+                        RequestRefresh();
+                        return OpenFile(raw, access, out n, out d, out info, false);
+                    }
+                    catch (Exception e) when (ReadFailed(e))
+                    {
+                        RequestRefresh();
+                        return STATUS_IO_DEVICE_ERROR;
+                    }
+                    reads[name] = cache = copy;
+                    RememberOrigin(name, copy.Hash);
+                    if (retain)
+                    {
+                        byte[] bytes = new byte[(int)size];
+                        try
+                        {
+                            using var input = File.OpenRead(cache.Path);
+                            input.ReadExactly(bytes);
+                            if (input.Length != size ||
+                                Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)) != copy.Hash)
+                                throw new IOException("Read cache changed");
+                        }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                        {
+                            reads.Remove(name);
+                            Retire(cache.Path);
+                            RequestRefresh();
+                            return STATUS_IO_DEVICE_ERROR;
+                        }
+                        small.Add(name, bytes);
+                        retained += bytes.Length;
+                        d = bytes;
+                        return GetFileInfo(n, d, out info);
+                    }
+                }
+                if (write)
+                {
+                    // An editor can request write access without ever changing a byte.
+                    // Keep this private copy out of the pending tree until first mutation.
+                    string folder = Receipts.Child(Parent(stage), "preview");
+                    try
+                    {
+                        small.TryGetValue(name, out var verified);
+                        long length = verified?.LongLength ?? entries[name].Size;
+                        RequireSpace(length);
+                        Directory.CreateDirectory(folder);
+                        path = Receipts.Child(folder, Guid.NewGuid().ToString("N"));
+                        Track(path, length);
+                        try
+                        {
+                            if (verified != null)
+                            {
+                                using var preview = File.Open(path, FileMode.CreateNew, FileAccess.Write);
+                                preview.Write(verified);
+                            }
+                            else
+                            {
+                                long version = generationId;
+                                bool valid = CopyPreview(cache, path, length);
+                                if (!node.Linked || node.Name != name || version != generationId ||
+                                    current != Interlocked.Read(ref requested) || Offline || local.Contains(name) ||
+                                    reads.GetValueOrDefault(name) != cache)
+                                {
+                                    // Never attach a private copy to a newer node or discard its cache.
+                                    Retire(path);
+                                    return retryLength ? OpenFile(raw, access, out n, out d, out info, false) : STATUS_IO_DEVICE_ERROR;
+                                }
+                                if (!valid)
+                                {
+                                    Retire(path);
+                                    reads.Remove(name);
+                                    Retire(cache.Path);
+                                    RequestRefresh();
+                                    return STATUS_IO_DEVICE_ERROR;
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            // Do not discard a possible partial copy on a failed open.
+                            if (!File.Exists(path)) ForgetCopy(path);
+                            throw;
+                        }
+                    }
+                    catch (IOException e) when ((e.HResult & 0xffff) is 39 or 112)
+                    {
+                        return Refuse(name, Request.Preview, e is CacheFull ? SpaceIssue.Cache : SpaceIssue.Disk);
+                    }
+                    catch (FileNotFoundException)
+                    {
+                        RequestRefresh();
+                        return STATUS_IO_DEVICE_ERROR;
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return STATUS_IO_DEVICE_ERROR; }
+                    node.Seed = cache?.Path;
+                    node.Preview = path;
+                    node.OpenGeneration = generationId;
+                }
+                else path = cache.Path;
+            }
+            try
+            {
+                d = new FileStream(path, FileMode.Open, write ? FileAccess.ReadWrite : FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.WriteThrough);
+                if (allocations.TryGetValue(path, out var allocation)) allocation.Handles++;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                ReleasePreview(node);
+                return STATUS_IO_DEVICE_ERROR;
+            }
+            if (write)
+            {
+                local.Add(name);
+                node.Writers.Add((FileStream)d);
+            }
+        }
+        return GetFileInfo(n, d, out info);
+    }
+    // Hash the bytes copied from this handle, not a later reopen of the path.
+    // A prior server revision may differ from this download after a refresh.
+    bool CopyPreview(Downloaded cache, string path, long length)
+    {
+        // A refresh can retire the read while the private copy is in progress.
+        var allocation = allocations.GetValueOrDefault(cache.Path);
+        if (allocation != null) allocation.Handles++;
+        try
+        {
+            using var input = File.Open(cache.Path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            using var output = File.Open(path, FileMode.CreateNew, FileAccess.Write);
+            return CopyVerified(input, output, cache.Hash, length);
+        }
+        finally
+        {
+            if (allocation != null && --allocation.Handles == 0 && allocation.Deleted) ForgetCopy(cache.Path);
+        }
+    }
+
+    protected virtual bool CopyVerified(FileStream input, FileStream output, string expected, long length)
+    {
+        if (input.Length != length) return false;
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] buffer = new byte[65536];
+        int count;
+        while ((count = input.Read(buffer)) > 0)
+        {
+            hash.AppendData(buffer, 0, count);
+            output.Write(buffer, 0, count);
+        }
+        return output.Position == length && Convert.ToHexString(hash.GetHashAndReset()) == expected;
+    }
+
+    public override int Create(string raw, uint opts, uint access, uint attrs, byte[] security, ulong alloc, out object n, out object d, out Info info, out string normal)
+    {
+        n = d = null;
+        info = default;
+        normal = null;
+        if (readOnly) return STATUS_ACCESS_DENIED;
+        string name = Resolve(raw);
+        if (Offline || string.IsNullOrEmpty(name)) return STATUS_ACCESS_DENIED;
+        if (entries.ContainsKey(name)) return STATUS_OBJECT_NAME_COLLISION;
+        bool dir = (opts & FILE_DIRECTORY_FILE) != 0;
+        if (dir)
+        {
+            try { mkdir(name); }
+            catch (Exception e) when (ReadFailed(e))
+            {
+                RequestRefresh();
+                return STATUS_ACCESS_DENIED;
+            }
+            remote.Add(name);
+        }
+        else
+        {
+            string path = Disk(name);
+            Directory.CreateDirectory(Parent(path));
+            if (!receipts.PrepareNew(name, path)) return STATUS_IO_DEVICE_ERROR;
+            using var empty = File.Open(path, FileMode.CreateNew, FileAccess.Write);
+            // A new local file is never proof of a previous server version.
+            original.Remove(name);
+            localOnly.Add(name);
+            local.Add(name);
+        }
+        entries.Add(name, new Entry(name, dir, 0, (ulong)DateTime.UtcNow.ToFileTimeUtc()));
+        ChildNames(Parent(name)).Add(name);
+        listings.Remove(Parent(name));
+        int status = Open(raw, opts, access, out n, out d, out info, out normal);
+        if (!dir && status == 0) { ((Node)n).Dirty = true; Staged(); }
+        return status;
+    }
+    public override int GetFileInfo(object n, object d, out Info info)
+    {
+        var node = (Node)n;
+        info = Describe(node.Directory, d switch { AttributesOnly a => a.Size, byte[] data => data.Length, FileStream f => f.Length, _ => 0 });
+        info.LastWriteTime = node.LastWrite;
+        if (node.Linked && node.Dirty) Staged();
+        if (node.Linked && node.Dirty && d is FileStream { CanWrite: true } &&
+            (entries[node.Name].Size != (long)info.FileSize || entries[node.Name].LastWrite != node.LastWrite))
+        {
+            entries[node.Name] = new Entry(node.Name, false, (long)info.FileSize, node.LastWrite);
+            listings.Remove(Parent(node.Name));
+        }
+        return 0;
+    }
+    // Keep one snapshot per editing session, before the first destructive
+    // operation. A failed copy must prevent mutation of the staged file.
+    // The trial has one synchronous writer. Count both legacy flat backups and
+    // per-file history once, including unfinished copies. Never prune on failure.
+    long used = HistoryBytes(new DirectoryInfo(history));
+    protected static long Charge(long size) => checked((Math.Max(1, size) + 4095) / 4096 * 4096);
+    static long HistoryBytes(DirectoryInfo folder)
+    {
+        if ((folder.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Linked history");
+        long total = 0;
+        foreach (var item in folder.EnumerateFileSystemInfos())
+        {
+            if ((item.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Linked history item");
+            total = checked(total + (item is DirectoryInfo dir ? HistoryBytes(dir) : Charge(((FileInfo)item).Length)));
+        }
+        return total;
+    }
+    // A single open handle can span multiple saves. Preserve flushed bytes
+    // before overwriting them, without copying the whole file on every append.
+    int BeforeEdit(Node node, ulong offset = 0)
+    {
+        if (readOnly) return STATUS_ACCESS_DENIED;
+        if (!node.Linked) return STATUS_IO_DEVICE_ERROR;
+        if (node.Dirty && offset >= (ulong)node.FlushedLength) return 0;
+        int status = Preserve(node.Name, node);
+        if (status == 0) node.FlushedLength = 0;
+        return status;
+    }
+
+    int Preserve(string name, Node node)
+    {
+        try
+        {
+            using var source = File.Open(node?.Preview ?? Disk(name), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            long charge = Charge(source.Length);
+            if (charge > new DriveInfo(Path.GetPathRoot(history)).AvailableFreeSpace)
+                return Refuse(name, Request.Backup, SpaceIssue.Disk);
+            if (node?.Preview != null && !receipts.PrepareNew(name, Disk(name))) return STATUS_IO_DEVICE_ERROR;
+            if (charge > historyLimit - used || !Snapshot(name, node, source, charge))
+                return Refuse(name, Request.Backup, SpaceIssue.Cache);
+            used += charge;
+            if (node?.Preview is string preview)
+            {
+                string target = Disk(name);
+                Directory.CreateDirectory(Parent(target));
+                File.Move(preview, target, false);
+                ForgetCopy(preview);
+                ForgetSmall(name);
+                node.Preview = null;
+            }
+            Accepted(name, Request.Backup);
+            return 0;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // A failed copy may have left bytes behind. Recount before retry.
+            used = historyLimit;
+            used = HistoryBytes(new DirectoryInfo(history));
+            if (e is IOException && (e.HResult & 0xffff) is 39 or 112)
+                return Refuse(name, Request.Backup, SpaceIssue.Disk);
+            return STATUS_IO_DEVICE_ERROR;
+        }
+    }
+    bool Snapshot(string name, Node node, FileStream source, long charge)
+    {
+        string folder = Receipts.Child(history, Path.GetFileName(receipts.Record(name)));
+        Directory.CreateDirectory(folder);
+        string path = Receipts.Child(folder, Guid.NewGuid().ToString("N"));
+        // Only the original cache that seeded this exact node can be reused.
+        // A rename or an external change must never substitute older bytes.
+        if (node?.Seed is string seed && reads.GetValueOrDefault(node.Name)?.Path == seed)
+        {
+            node.Seed = null;
+            if (ReuseSeed(seed, source, path))
+            {
+                reads.Remove(node.Name);
+                ForgetCopy(seed);
+                return true;
+            }
+            source.Position = 0;
+        }
+        if (!Fits(charge)) return false;
+        string pending = path + ".partial";
+        using (var copy = File.Open(pending, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            source.CopyTo(copy);
+            copy.Flush(true);
+        }
+        File.Move(pending, path);
+        return true;
+    }
+    static bool ReuseSeed(string seed, FileStream source, string path)
+    {
+        try
+        {
+            using var cached = File.Open(seed, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (source.Length != cached.Length) return false;
+            byte[] left = new byte[65536], right = new byte[65536];
+            int count;
+            while ((count = source.Read(left)) > 0)
+            {
+                cached.ReadExactly(right.AsSpan(0, count));
+                if (!left.AsSpan(0, count).SequenceEqual(right.AsSpan(0, count))) return false;
+            }
+            if (cached.Position != cached.Length) return false;
+            File.Move(seed, path);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
+    public override int Overwrite(object n, object d, uint a, bool replace, ulong size, out Info info)
+    {
+        info = default;
+        if (d is not FileStream { CanWrite: true } file) return STATUS_ACCESS_DENIED;
+        int status = BeforeEdit((Node)n);
+        if (status != 0) return status;
+        file.SetLength(0);
+        ((Node)n).Changed();
+        return GetFileInfo(n, d, out info);
+    }
+    public override int Read(object n, object d, IntPtr buf, ulong offset, uint len, out uint bytes)
+    {
+        if (d is AttributesOnly) { bytes = 0; return STATUS_ACCESS_DENIED; }
+        if (d is byte[] data)
+        {
+            bytes = offset >= (ulong)data.Length ? 0 : Math.Min(len, (uint)data.Length - (uint)offset);
+            if (bytes == 0) return STATUS_END_OF_FILE;
+            Marshal.Copy(data, (int)offset, buf, (int)bytes);
+            return 0;
+        }
+        int length = checked((int)len);
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(length);
+        try
+        {
+            // The rented array may exceed the caller's native buffer.
+            int count = RandomAccess.Read(((FileStream)d).SafeFileHandle, buffer.AsSpan(0, length), checked((long)offset));
+            bytes = (uint)count;
+            Marshal.Copy(buffer, 0, buf, count);
+            return count == 0 ? STATUS_END_OF_FILE : 0;
+        }
+        finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
+    }
+    public override int Write(object n, object d, IntPtr buf, ulong offset, uint len, bool append, bool constrained, out uint bytes, out Info info)
+    {
+        info = default;
+        bytes = 0;
+        if (d is not FileStream { CanWrite: true } f) return STATUS_ACCESS_DENIED;
+        if (append) offset = (ulong)f.Length;
+        if (constrained) len = (uint)Math.Min(len, offset >= (ulong)f.Length ? 0 : (ulong)f.Length - offset);
+        if (len == 0) return GetFileInfo(n, d, out info);
+        int status = BeforeEdit((Node)n, offset);
+        if (status != 0) return status;
+        byte[] b = new byte[len];
+        Marshal.Copy(buf, b, 0, b.Length);
+        RandomAccess.Write(f.SafeFileHandle, b, checked((long)offset));
+        ((Node)n).Changed();
+        bytes = len;
+        return GetFileInfo(n, d, out info);
+    }
+    public override int SetFileSize(object n, object d, ulong size, bool allocation, out Info info)
+    {
+        info = default;
+        if (d is not FileStream { CanWrite: true } f) return STATUS_ACCESS_DENIED;
+        if (size < (ulong)f.Length || !allocation && size > (ulong)f.Length)
+        {
+            int status = BeforeEdit((Node)n, size);
+            if (status != 0) return status;
+            f.SetLength(checked((long)size));
+            ((Node)n).Changed();
+        }
+        return GetFileInfo(n, d, out info);
+    }
+    public override int Flush(object n, object d, out Info info)
+    {
+        info = default;
+        (d as FileStream)?.Flush(true);
+        if (n is Node { Linked: true, Dirty: true } node && d is FileStream { CanWrite: true } writer)
+            node.FlushedLength = writer.Length;
+        return n == null ? 0 : GetFileInfo(n, d, out info);
+    }
+    public override int Rename(object n, object d, string from, string to, bool replace)
+    {
+        var node = (Node)n;
+        if (readOnly || d is byte[] or AttributesOnly) return STATUS_ACCESS_DENIED;
+        var dest = Resolve(to);
+        if (Offline || string.IsNullOrEmpty(dest) || node.Directory || !node.Linked ||
+            !File.Exists(Disk(node.Name)) || !string.Equals(Parent(dest), Parent(node.Name), StringComparison.OrdinalIgnoreCase))
+            return STATUS_ACCESS_DENIED;
+        if (entries.TryGetValue(dest, out var old))
+        {
+            if (!replace) return STATUS_OBJECT_NAME_COLLISION;
+            if (nodes.TryGetValue(dest, out var holder) && holder.Writers.Count != 0) return STATUS_SHARING_VIOLATION;
+            if (old.Directory || StringComparer.OrdinalIgnoreCase.Equals(node.Name, dest))
+                return STATUS_ACCESS_DENIED;
+        }
+        var f = (FileStream)d;
+        f.Flush(true);
+        string target = Disk(dest);
+        // Only a known PC edit may be replaced. Never recreate a missing
+        // edit or overwrite an unexpected file that appeared under stage.
+        bool staged = local.Contains(dest);
+        if (!staged && !receipts.PrepareNew(dest, target)) return STATUS_IO_DEVICE_ERROR;
+        if (staged)
+        {
+            if (!replace || !File.Exists(target)) return STATUS_IO_DEVICE_ERROR;
+            int status = Preserve(dest, null);
+            if (status != 0) return status;
+        }
+        // A server-only destination gets a new PC overlay. If no content was
+        // read, Seal below retains a null baseline and comparison stays blocked.
+        File.Move(Disk(node.Name), target, staged);
+        // Moving a PC overlay reveals the server original at the old name.
+        // Re-list just this parent on its next lookup, never during the move.
+        if (!localOnly.Remove(node.Name))
+        {
+            loaded.Remove(Parent(node.Name));
+            if (reads.Remove(node.Name, out var cached)) Retire(cached.Path);
+        }
+        if (old == null)
+        {
+            original.Remove(dest);
+            localOnly.Add(dest);
+        }
+        ForgetSmall(node.Name);
+        ForgetSmall(dest);
+        if (nodes.Remove(dest, out var prior)) prior.Linked = false;
+        nodes.Remove(node.Name);
+        entries.Remove(node.Name);
+        var siblings = ChildNames(Parent(node.Name));
+        siblings.Remove(node.Name);
+        siblings.Add(dest);
+        local.Remove(node.Name);
+        local.Add(dest);
+        nodes[dest] = node;
+        node.Seed = null;
+        node.Name = dest;
+        entries[dest] = new Entry(dest, false, f.Length, node.LastWrite);
+        listings.Remove(Parent(dest));
+        receipts.Seal(dest, f, original.GetValueOrDefault(dest));
+        Staged();
+        node.Dirty = false;
+        return 0;
+    }
+    public override int CanDelete(object n, object d, string name) => STATUS_ACCESS_DENIED;
+    void ReleasePreview(Node node)
+    {
+        if (node.Writers.Count != 0 || node.Preview == null) return;
+        Retire(node.Preview);
+        node.Preview = node.Seed = null;
+        if (!node.Linked) return;
+        local.Remove(node.Name);
+        if (node.OpenGeneration != generationId) RequestRefresh();
+    }
+    public override void Cleanup(object n, object d, string raw, uint flags)
+    {
+        var node = (Node)n;
+        if (d is not FileStream f || !node.Writers.Remove(f)) return;
+        ReleasePreview(node);
+        if (node.Writers.Count == 0 && node.Linked && node.Dirty)
+        {
+            receipts.Seal(node.Name, f, original.GetValueOrDefault(node.Name));
+            node.Dirty = false;
+        }
+    }
+    public override void Close(object n, object d)
+    {
+        if (d is not FileStream file) return;
+        // A rejected overwrite can close without Cleanup. Never seal a failed open.
+        var node = (Node)n;
+        if (node.Writers.Remove(file)) ReleasePreview(node);
+        string path = file.Name;
+        file.Dispose();
+        if (allocations.TryGetValue(path, out var allocation) &&
+            --allocation.Handles == 0 && allocation.Deleted) ForgetCopy(path);
+    }
+}
+
+sealed record Downloaded(string Path, string Hash);
+sealed record Entry(string Name, bool Directory, long Size, ulong LastWrite = 0);

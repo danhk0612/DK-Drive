@@ -1,0 +1,730 @@
+using Fsp;
+using Info = Fsp.Interop.FileInfo;
+using System.Diagnostics;
+using System.Security.Cryptography;
+
+
+namespace DKDrive;
+
+sealed partial class Mount
+{
+    PcDrive? pc;
+    internal bool Editing => pc?.Attached == true;
+    internal void ReserveQuit() => pc?.ReserveQuit();
+    internal void CancelQuit() => pc?.CancelQuit();
+    internal bool WaitingForClose => pc?.WaitingForClose == true;
+    internal bool WatchDue => pc?.WatchDue == true;
+    internal Task Polling { get; set; } = Task.CompletedTask;
+    internal async Task PollOpenDirectories()
+    {
+        if (!await pc!.RefreshOpenDirectories() && TrustFailure == null && !NetworkFailure)
+            ReportNetworkFailure();
+    }
+    internal void PauseRemoteReads() => pc?.Pause();
+    internal bool TryReserveReconnect() => !Running && pc?.TryReserveReconnect() == true;
+    internal bool HasLocalChanges => pc?.HasLocalChanges == true;
+    internal string EditStatus => pc?.Status ?? "준비";
+
+    internal async Task StartPc(MountPlan plan, Profile profile, ProcessStartInfo command,
+        List<RecoveryItem>? resume = null)
+    {
+        if (profile.Protocol != "SFTP" || command.ArgumentList.Count < 3 ||
+            command.ArgumentList[0] != "mount" || command.ArgumentList[2] != profile.Drive ||
+            command.Environment[$"RCLONE_CONFIG_DK{profile.Id:N}_KNOWN_HOSTS_FILE".ToUpperInvariant()] != plan.KnownHosts ||
+            !File.Exists(plan.KnownHosts) ||
+            OptionIndex(command, "--read-only") < 0 ||
+            command.ArgumentList[1] != $"dk{profile.Id:N}:" + profile.Folder ||
+            profile.Folder.IndexOfAny(['[', ']']) >= 0)
+            throw new IOException("SFTP 개발 연결의 시작 폴더와 읽기 전용 설정을 확인하세요.");
+        if (resume != null ? !PcDrive.CanResume(plan, profile, resume)
+            : await Task.Run(() => PendingCache.HasPending(plan.WriteRoot(profile))))
+            throw new IOException("PC 저장본을 먼저 확인하세요.");
+        pc = new PcDrive(plan, profile, command, ReportNetworkFailure) { ResumeItems = resume };
+        await Start(command, profile.Drive);
+    }
+}
+
+// Local-only editing. The pinned SFTP process is an authenticated read-only
+// bridge. No Windows mutation callback is wired to a remote writer.
+sealed class PcDrive : IDisposable
+{
+    readonly Profile profile;
+    readonly MountPlan plan;
+    readonly string remote, controlToken, token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+    Reader? reader;
+    FileSystemHost? host;
+    EditVolume? volume;
+    public bool Attached => host != null;
+    public bool HasLocalChanges => volume is { Edited: true } or { Failed: true };
+    public bool TryReserveReconnect() => Attached && volume!.TryReserveReconnect();
+    public string Status => volume?.Failed == true ? "PC 저장 상태 확인 필요 · 서버 미전송"
+        : volume?.LastSpaceIssue switch
+        {
+            TrialDrive.SpaceIssue.Cache => CacheWarning,
+            TrialDrive.SpaceIssue.Disk => DiskWarning,
+            _ => volume?.Edited == true ? "PC 편집본 있음 · 서버 미전송" : IdleStatus
+        };
+    internal const string CacheWarning = "캐시 한도 초과 · 별도 저장 후 캐시를 늘리세요.";
+    internal const string DiskWarning = "PC 공간 부족 · 공간 확보 후 다시 시도하세요.";
+    internal const string IdleStatus = "PC 편집 모드 · 서버 미전송";
+
+    readonly Action reportTimeout;
+
+    public PcDrive(MountPlan plan, Profile p, ProcessStartInfo cmd, Action reportTimeout)
+    {
+        this.reportTimeout = reportTimeout;
+        this.plan = plan;
+        profile = p;
+        remote = cmd.ArgumentList[1];
+        controlToken = cmd.Environment["RCLONE_RC_PASS"]!;
+    }
+
+    internal List<RecoveryItem>? ResumeItems { get; init; }
+
+    internal static bool CanResume(MountPlan plan, Profile p, List<RecoveryItem> items)
+    {
+        if (p.Protocol != "SFTP" || items.Count == 0) return false;
+        string stage = Path.Combine(plan.CachePath(p), "stage");
+        return items.All(item => item is { Complete: true, PreviousEdit: false, Receipt: not null,
+                InspectedHash.Length: 32, Variant: null } &&
+            item.PathOnDisk == Path.Combine(stage, item.Name) &&
+            !item.Name.Split('\\').Any(MountPlan.AmbiguousWindowsName));
+    }
+
+    void CheckPending(string state)
+    {
+        string root = plan.WriteRoot(profile);
+        if (ResumeItems == null)
+        {
+            if (PendingCache.HasPending(root)) throw new IOException("PC 저장본 확인 필요");
+            return;
+        }
+
+        // Login may have taken time. Recheck the whole set, not just the
+        // selected row. A changed receipt or extra file requires a fresh review.
+        var current = PendingCache.ForReview(root, state);
+        if (current.Count != ResumeItems.Count || !CanResume(plan, profile, current)) throw new RecoveryChanged();
+        var expected = ResumeItems.ToDictionary(x => x.PathOnDisk, StringComparer.Ordinal);
+        foreach (var item in current)
+            if (!expected.TryGetValue(item.PathOnDisk, out var old) || old.Receipt != item.Receipt ||
+                !CryptographicOperations.FixedTimeEquals(old.InspectedHash!, item.InspectedHash!))
+                throw new RecoveryChanged();
+    }
+
+    public void Configure(ProcessStartInfo cmd)
+    {
+        var a = cmd.ArgumentList;
+        // Evaluate the saved preset before removing the mount-only flag.
+        // Changing Network on the profile would disable NAS idle pooling.
+        int network = Mount.OptionIndex(cmd, "--network-mode");
+        if (network >= 0) a.RemoveAt(network);
+        a[0] = "serve";
+        a[2] = remote;
+        a[1] = "webdav";
+        int mode = a.IndexOf("--vfs-cache-mode");
+        if (mode < 0 || mode + 1 >= a.Count) throw new IOException("읽기 캐시 설정을 확인하세요.");
+        a[mode + 1] = "off";
+        foreach (var arg in new[] { "--rc-serve", "--addr", "127.0.0.1:0", "--user", "trial" }) a.Add(arg);
+        cmd.Environment["RCLONE_PASS"] = token;
+    }
+
+    public void Attach(int control)
+    {
+        string state = plan.CachePath(profile);
+        RecoveryItem.CheckWorkPath(plan.Root, state);
+        Directory.CreateDirectory(state);
+        string Area(string name) => Directory.CreateDirectory(Receipts.Child(state, name)).FullName;
+        var reads = Area("reads");
+        var stage = Area("stage");
+        var history = Area("history");
+        Area("receipts");
+        reader = new Reader(control, token);
+        Entry[] List(string dir) => Read(cancel => reader.ListRemote(dir, remote, control, controlToken, cancel));
+        Downloaded Fetch(string name, long size, CancellationToken refresh) => Read(cancel =>
+        {
+            string path = Receipts.Child(reads, Guid.NewGuid().ToString("N"));
+            using var linked = refresh.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(cancel, refresh) : null;
+            try
+            {
+                return new Downloaded(path, reader.FetchRemote(name, path, size, remote, control, controlToken,
+                    linked?.Token ?? cancel));
+            }
+            catch (OperationCanceledException) when (refresh.IsCancellationRequested && !cancel.IsCancellationRequested)
+            {
+                // A superseded disk read retries through OpenFile, not the
+                // session timeout handler. No write handle has been issued yet.
+                return null;
+            }
+        });
+        volume = new EditVolume(stage, history, new Receipts(state, profile.Id), List, Fetch, profile)
+        {
+            CacheLimit = (long)profile.SizeGB << 30,
+            ReportChanges = QueueChanges,
+            FetchSmall = (name, size) => Read(cancel => reader.FetchSmall(name, size, remote, control, controlToken, cancel))
+        };
+        volume.CountExistingCopies(reads, Area("preview"));
+        if (ResumeItems != null) volume.RestoreLocal(ResumeItems);
+        try { volume.LoadRoot(); }
+        catch (IOException e) { throw new IOException("시작 폴더와 접근 권한, Windows 파일 이름 호환성을 확인하세요.", e); }
+        // The server lookup may have stalled since the user chose to resume.
+        CheckPending(state);
+        var candidate = new FileSystemHost(volume)
+        {
+            SectorSize = 512, SectorsPerAllocationUnit = 8, FileInfoTimeout = 0,
+            CasePreservedNames = true, FlushAndPurgeOnCleanup = true, FileSystemName = "DK-Drive"
+        };
+        try
+        {
+            if (candidate.Mount(profile.Drive, null, false, 0) < 0)
+                throw new IOException("WinFsp 연결 실패 · 드라이브 문자를 확인하세요.");
+            host = candidate;
+        }
+        catch { candidate.Dispose(); throw; }
+    }
+
+    // Keep Windows callbacks local until the monitor verifies the SFTP root
+    // and acknowledges the same failure generation. Only reads are cancelled.
+    readonly object readGate = new();
+    volatile CancellationTokenSource? readSession = new();
+
+    public void Pause() => CancelReads(null);
+
+    void CancelReads(CancellationToken? expired)
+    {
+        CancellationTokenSource active;
+        lock (readGate)
+        {
+            if (readSession == null || (expired.HasValue && expired.Value != readSession.Token)) return;
+            active = readSession;
+            readSession = null;
+            volume?.RequestRefresh();
+            if (expired.HasValue) reportTimeout();
+        }
+        // Cancellation callbacks may complete a Windows read. Never run
+        // them under the lock used to acquire the next session's token.
+        using (active) active.Cancel();
+    }
+
+    T Read<T>(Func<CancellationToken, T> fetch)
+    {
+        CancellationToken cancel;
+        lock (readGate)
+            cancel = readSession?.Token ?? throw new IOException("SFTP 연결 확인 대기 중");
+        try { return fetch(cancel); }
+        catch (OperationCanceledException)
+        {
+            // A cancelled read can finish after a successful reconnect.
+            // Only a timeout in the current session may pause that session.
+            CancelReads(cancel);
+            throw;
+        }
+    }
+
+    public void Resume()
+    {
+        lock (readGate)
+        {
+            if (readSession != null) return;
+            volume?.RequestRefresh();
+            readSession = new();
+        }
+    }
+
+    // During reconnect ordinary reads are paused. Only probe the pinned
+    // backend here. RefreshStatus still owns failure and host key checks.
+    public Task<bool> RefreshRoot(int control) => Task.Run(() =>
+    {
+        if (volume == null || reader == null) return false;
+        try
+        {
+            var root = reader.ListRemote("", remote, control, controlToken);
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (root.Any(entry => !names.Add(entry.Name))) return false;
+            volume.RefreshListing();
+            return true;
+        }
+        catch (Exception e) when (e is IOException or HttpRequestException or OperationCanceledException
+            or System.Text.Json.JsonException or InvalidOperationException) { return false; }
+    });
+
+    public bool WatchDue => readSession != null && volume?.WatchDue == true;
+
+    // Re-enter through Windows so listing state stays on the dispatcher.
+    // The UI keeps the mount busy while this refresh is in progress.
+    public Task<bool> RefreshOpenDirectories() => Task.Run(() =>
+    {
+        if (volume == null) return false;
+        foreach (string path in volume.OpenDirectories())
+        {
+            if (readSession == null) return false;
+            try { _ = Directory.EnumerateFileSystemEntries(profile.Drive + path).FirstOrDefault(); }
+            catch (DirectoryNotFoundException) { } // previously watched folder removed
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+            // The first lookup consumes RequestRefresh and clears a prior outage.
+            if (volume.Offline) return false;
+        }
+        return true;
+    });
+
+    // Serialize batches outside filesystem callbacks. A rename may already
+    // own the driver lock. Never wait for it while holding the volume gate.
+    readonly object notificationGate = new();
+    Task notifications = Task.CompletedTask;
+    bool detached;
+
+    void QueueChanges(Fsp.Interop.NotifyInfo[] changes)
+    {
+        lock (notificationGate)
+        {
+            if (detached) return;
+            notifications = notifications.ContinueWith(_ => SendChanges(changes),
+                CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default).Unwrap();
+        }
+    }
+
+    async Task SendChanges(Fsp.Interop.NotifyInfo[] changes)
+    {
+        for (int attempt = 0; attempt < 10; attempt++)
+        {
+            lock (notificationGate)
+            {
+                if (detached || host == null) return;
+                if (host.NotifyBegin(0) == 0)
+                {
+                    try { host.Notify(changes); }
+                    finally { host.NotifyEnd(); }
+                    return;
+                }
+            }
+            await Task.Delay(20).ConfigureAwait(false);
+        }
+    }
+
+    internal const string CloseWriter = "편집 중인 파일을 닫은 뒤 연결을 끊으세요.";
+    internal const string PendingOperation = "파일 처리 중입니다. 잠시 후 다시 종료하세요.";
+    public void ReserveQuit() => volume?.ReserveQuit();
+    public void CancelQuit() => volume?.CancelQuit();
+    public bool WaitingForClose => volume?.WaitingForClose == true;
+
+    public void Detach()
+    {
+        if (host == null) return;
+        if (!volume!.BeginStop()) throw new IOException(CloseWriter);
+        Pause();
+        lock (notificationGate) detached = true;
+        host.Unmount();
+        host.Dispose();
+        host = null;
+        volume.ReleaseReads();
+    }
+
+    public void Dispose()
+    {
+        Detach();
+        Pause();
+        reader?.Dispose();
+    }
+
+    sealed class EditVolume(string stage, string history, Receipts receipts, Func<string, Entry[]> list,
+        Func<string, long, CancellationToken, Downloaded> fetch, Profile p) : TrialDrive(stage, "", history, receipts, list,
+            (name, size) => fetch(name, size, CancellationToken.None),
+            _ => throw new IOException("PC 편집 연결에서 서버 폴더 생성은 지원하지 않습니다."),
+            () => { }, p.DirTime * 1000L, (long)p.SizeGB << 30)
+    {
+        readonly DriveInfo disk = new(Path.GetPathRoot(stage)!);
+        public required Action<Fsp.Interop.NotifyInfo[]> ReportChanges { get; init; }
+        readonly Dictionary<string, Dictionary<string, Entry>> snapshots = new(StringComparer.OrdinalIgnoreCase);
+
+        readonly Dictionary<string, (Entry Entry, string Hash)> observations = new(StringComparer.Ordinal);
+
+        protected override void Observed(Entry entry, string hash)
+        {
+            // Equal SFTP timestamps and lengths do not prove equal contents.
+            // Only signal this case after reading actual bytes.
+            if (observations.TryGetValue(entry.Name, out var prior) && prior.Entry == entry && prior.Hash != hash)
+                ReportChanges([new()
+                {
+                    FileName = @"\" + entry.Name,
+                    Action = Fsp.Interop.NotifyAction.Modified,
+                    Filter = Fsp.Interop.NotifyFilter.ChangeLastWrite
+                }]);
+            observations[entry.Name] = (entry, hash);
+        }
+
+        protected override void Listed(string dir, Dictionary<string, Entry> batch, HashSet<string> localNames)
+        {
+            snapshots.TryGetValue(dir, out var previous);
+            snapshots[dir] = batch;
+            if (previous == null) return;
+            List<Fsp.Interop.NotifyInfo> changes = [];
+            void Add(Entry entry, Fsp.Interop.NotifyAction action) => changes.Add(new()
+            {
+                FileName = @"\" + entry.Name,
+                Action = action,
+                Filter = entry.Directory ? Fsp.Interop.NotifyFilter.ChangeDirName : Fsp.Interop.NotifyFilter.ChangeFileName
+            });
+            // SFTP listings do not prove a rename. Report removals before additions.
+            foreach (var (name, old) in previous)
+            {
+                if (localNames.Contains(name)) continue;
+                if (batch.TryGetValue(name, out var current) && old.Name == current.Name &&
+                    old.Directory == current.Directory)
+                {
+                    if (!old.Directory && (current.Size != old.Size || current.LastWrite != old.LastWrite))
+                        changes.Add(new()
+                        {
+                            FileName = @"\" + current.Name,
+                            Action = Fsp.Interop.NotifyAction.Modified,
+                            Filter = Fsp.Interop.NotifyFilter.ChangeLastWrite |
+                                (current.Size == old.Size ? Fsp.Interop.NotifyFilter.None : Fsp.Interop.NotifyFilter.ChangeSize)
+                        });
+                    continue;
+                }
+                observations.Remove(old.Name);
+                Add(old, Fsp.Interop.NotifyAction.Removed);
+                if (old.Directory) snapshots.Remove(name);
+            }
+            foreach (var (name, current) in batch)
+            {
+                if (localNames.Contains(name)) continue;
+                if (previous.TryGetValue(name, out var old) && old.Name == current.Name &&
+                    old.Directory == current.Directory) continue;
+                Add(current, Fsp.Interop.NotifyAction.Added);
+            }
+            if (changes.Count != 0) ReportChanges(changes.ToArray());
+        }
+        // WinFsp fine-grained dispatch. All mutable filesystem state stays
+        // under gate. Downloads and private preview copies can release it.
+        readonly object gate = new();
+        int opening;
+        readonly SemaphoreSlim slots = new(4, 4);
+        readonly Dictionary<(long, string), Lazy<byte[]>> pending = [];
+        protected override byte[] ReadSmall(string name, long size, long generation)
+        {
+            var key = (generation, name);
+            if (!pending.TryGetValue(key, out var read))
+                pending[key] = read = new(() =>
+                {
+                    slots.Wait();
+                    try { return FetchSmall(name, size); }
+                    finally { slots.Release(); }
+                });
+            opening++;
+            Monitor.Exit(gate);
+            byte[] data;
+            try { data = read.Value; }
+            finally
+            {
+                Monitor.Enter(gate);
+                opening--;
+                if (pending.GetValueOrDefault(key) == read) pending.Remove(key);
+            }
+            if (stopping) throw new IOException("연결 종료 중");
+            return data;
+        }
+
+        // Only one disk download at a time. Waiters release gate so writes
+        // on existing handles and local directory queries can still run.
+        readonly object downloadGate = new();
+        CancellationTokenSource? currentDownload;
+        public void RefreshListing()
+        {
+            CancellationTokenSource? obsolete;
+            lock (downloadGate)
+            {
+                RequestRefresh();
+                obsolete = currentDownload;
+                currentDownload = null;
+            }
+            // Ownership transfers to the refresher. The dispatcher never
+            // disposes the source while its cancellation callbacks are running.
+            if (obsolete != null)
+                using (obsolete) obsolete.Cancel();
+        }
+
+        bool downloading;
+        int copying;
+        protected override bool DiskReadActive => downloading || copying != 0;
+        protected override bool CopyVerified(FileStream input, FileStream output, string expected, long length)
+        {
+            opening++;
+            copying++;
+            Monitor.Exit(gate);
+            bool valid;
+            try { valid = base.CopyVerified(input, output, expected, length); }
+            finally
+            {
+                Monitor.Enter(gate);
+                copying--;
+                opening--;
+            }
+            if (stopping) throw new IOException("연결 종료 중");
+            return valid;
+        }
+
+        protected override Downloaded ReadDisk(string name, long size, int copies, Func<bool> needed)
+        {
+            opening++;
+            try
+            {
+                while (downloading && !stopping) Monitor.Wait(gate);
+                if (stopping) throw new IOException("연결 종료 중");
+                if (!needed()) return null;
+                RequireSpace(size, copies);
+                CancellationTokenSource download;
+                CancellationToken refresh;
+                lock (downloadGate)
+                {
+                    if (!needed()) return null;
+                    currentDownload = download = new();
+                    refresh = download.Token;
+                }
+                DownloadingBytes = checked(Charge(size) * copies);
+                downloading = true;
+                Monitor.Exit(gate);
+                Downloaded copy;
+                try { copy = fetch(name, size, refresh); }
+                finally
+                {
+                    Monitor.Enter(gate);
+                    lock (downloadGate)
+                    {
+                        if (currentDownload == download)
+                        {
+                            currentDownload = null;
+                            download.Dispose();
+                        }
+                    }
+                    DownloadingBytes = 0;
+                    downloading = false;
+                    Monitor.PulseAll(gate);
+                }
+                if (!stopping) return copy;
+                if (copy != null) Retire(copy.Path);
+                throw new IOException("연결 종료 중");
+            }
+            finally { opening--; }
+        }
+
+        public override int GetSecurityByName(string raw, out uint attrs, ref byte[] data)
+        {
+            lock (gate) return base.GetSecurityByName(raw, out attrs, ref data);
+        }
+        public override bool ReadDirectoryEntry(object n, object d, string pattern, string marker, ref object context, out string leaf, out Info info)
+        {
+            lock (gate) return base.ReadDirectoryEntry(n, d, pattern, marker, ref context, out leaf, out info);
+        }
+        public override int GetFileInfo(object n, object d, out Info info)
+        {
+            lock (gate) return base.GetFileInfo(n, d, out info);
+        }
+        public override int Overwrite(object n, object d, uint a, bool replace, ulong size, out Info info)
+        {
+            lock (gate) return base.Overwrite(n, d, a, replace, size, out info);
+        }
+        public override int Read(object n, object d, IntPtr buf, ulong offset, uint len, out uint bytes)
+        {
+            lock (gate) return base.Read(n, d, buf, offset, len, out bytes);
+        }
+        public override int Write(object n, object d, IntPtr buf, ulong offset, uint len, bool append, bool constrained, out uint bytes, out Info info)
+        {
+            lock (gate) return base.Write(n, d, buf, offset, len, append, constrained, out bytes, out info);
+        }
+        public override int SetFileSize(object n, object d, ulong size, bool allocation, out Info info)
+        {
+            lock (gate) return base.SetFileSize(n, d, size, allocation, out info);
+        }
+        public override int Flush(object n, object d, out Info info)
+        {
+            lock (gate) return base.Flush(n, d, out info);
+        }
+        readonly HashSet<FileStream> active = [];
+        readonly Dictionary<string, int> directories = new(StringComparer.OrdinalIgnoreCase);
+        long nextWatch;
+        public bool WatchDue
+        {
+            get
+            {
+                // The UI timer must not wait behind a network read.
+                if (!Monitor.TryEnter(gate)) return false;
+                try
+                {
+                    // Reopening a cached folder must not restart its lifetime.
+                    // Keep the earlier watch deadline if another folder renewed the cache.
+                    return !stopping && !DiskReadActive && directories.Count != 0 &&
+                        Environment.TickCount64 >= Math.Min(nextWatch, ListingDeadline);
+                }
+                finally { Monitor.Exit(gate); }
+            }
+        }
+
+        public string[] OpenDirectories()
+        {
+            lock (gate)
+            {
+                long now = Environment.TickCount64;
+                nextWatch = ListingDeadline > now ? ListingDeadline : now + p.DirTime * 1000L;
+                return directories.Keys.ToArray();
+            }
+        }
+
+        int openFiles;
+        bool stopping;
+        volatile bool quitPending;
+
+        // Reserve all editing volumes before detaching the first one. A new
+        // write handle must not slip in between the check and the unmount.
+        public void ReserveQuit()
+        {
+            if (!Monitor.TryEnter(gate)) throw new IOException(PendingOperation);
+            try
+            {
+                if (active.Count != 0) throw new IOException(CloseWriter);
+                if (opening != 0) throw new IOException(PendingOperation);
+                quitPending = true;
+            }
+            finally { Monitor.Exit(gate); }
+        }
+
+        public void CancelQuit() => quitPending = false;
+
+        public bool WaitingForClose
+        {
+            get
+            {
+                if (!Monitor.TryEnter(gate)) return true;
+                try { return active.Count != 0; }
+                finally { Monitor.Exit(gate); }
+            }
+        }
+        public volatile bool Edited;
+
+        // A failed bridge may be replaced only between opens. Never wait on
+        // the UI thread for a callback that is still reading the network.
+        public bool TryReserveReconnect()
+        {
+            if (!Monitor.TryEnter(gate)) return false;
+            try
+            {
+                if (stopping || opening != 0 || Edited || Failed || openFiles != 0 || active.Count != 0) return false;
+                stopping = true;
+                return true;
+            }
+            finally { Monitor.Exit(gate); }
+        }
+
+        public bool BeginStop()
+        {
+            lock (gate)
+            {
+                if (active.Count != 0) return false;
+                stopping = true;
+                return true;
+            }
+        }
+
+        public override int GetVolumeInfo(out Fsp.Interop.VolumeInfo info)
+        {
+            info = default;
+            info.TotalSize = (ulong)disk.TotalSize;
+            info.FreeSize = (ulong)disk.AvailableFreeSpace;
+            info.SetVolumeLabel(p.Name.Length > 32 ? p.Name[..32] : p.Name);
+            return 0;
+        }
+
+        readonly HashSet<string> preparing = new(StringComparer.OrdinalIgnoreCase);
+        public override int Open(string raw, uint opts, uint access, out object n, out object d, out Info info, out string normal)
+        {
+            lock (gate)
+            {
+                // ReplaceFile opens the old file for deletion and data writes before
+                // moving it aside. The PC overlay cannot commit that multi-step swap.
+                // Reject this open before creating a preview or moving the old edit.
+                const uint openReparsePoint = 0x00200000;
+                const uint deleteAndWrite = (uint)(System.Security.AccessControl.FileSystemRights.Delete |
+                    System.Security.AccessControl.FileSystemRights.WriteData);
+                if ((opts & openReparsePoint) != 0 && (access & deleteAndWrite) == deleteAndWrite)
+                { n = d = normal = null; info = default; return STATUS_ACCESS_DENIED; }
+                // Two write opens of the same file must share one verified preview.
+                // Serialize preparation only, never the lifetime of a writer.
+                bool writer = (access & 6) != 0;
+                if (writer && preparing.Contains(raw))
+                {
+                    opening++;
+                    try { while (!stopping && preparing.Contains(raw)) Monitor.Wait(gate); }
+                    finally { opening--; }
+                }
+                if (stopping || (quitPending && writer))
+                { n = d = normal = null; info = default; return STATUS_DEVICE_NOT_READY; }
+                int status;
+                if (writer) preparing.Add(raw);
+                try { status = base.Open(raw, opts, access, out n, out d, out info, out normal); }
+                finally
+                {
+                    if (writer)
+                    {
+                        preparing.Remove(raw);
+                        Monitor.PulseAll(gate);
+                    }
+                }
+                if (status == 0 && d == null && (access & 1) != 0)
+                {
+                    // FILE_LIST_DIRECTORY is also requested by directory watchers.
+                    d = normal;
+                    if (directories.Count == 0) nextWatch = ListingDeadline;
+                    directories[normal] = directories.GetValueOrDefault(normal) + 1;
+                }
+                if (status == 0 && d is FileStream or byte[] or AttributesOnly) openFiles++;
+                if (status == 0 && d is FileStream { CanWrite: true } stream) active.Add(stream);
+                return status;
+            }
+        }
+        public override int Create(string raw, uint opts, uint access, uint attrs, byte[] security, ulong alloc,
+            out object n, out object d, out Info info, out string normal)
+        {
+            lock (gate)
+            {
+                if (stopping || quitPending || (opts & FILE_DIRECTORY_FILE) != 0 || (access & 6) == 0)
+                { n = d = normal = null; info = default; return STATUS_ACCESS_DENIED; }
+                return base.Create(raw, opts, access, attrs, security, alloc, out n, out d, out info, out normal);
+            }
+        }
+        public override void Cleanup(object n, object d, string raw, uint flags)
+        {
+            lock (gate)
+            {
+                try { base.Cleanup(n, d, raw, flags); }
+                finally { if (d is FileStream file) active.Remove(file); }
+            }
+        }
+        public override void Close(object n, object d)
+        {
+            lock (gate)
+            {
+                if (d is string path && --directories[path] == 0) directories.Remove(path);
+                if (d is FileStream or byte[] or AttributesOnly) openFiles--;
+                if (d is FileStream file) active.Remove(file);
+                base.Close(n, d);
+            }
+        }
+        public override int Rename(object n, object d, string from, string to, bool replace)
+        {
+            lock (gate)
+            {
+                if (stopping || quitPending) return STATUS_DEVICE_NOT_READY;
+                int status = base.Rename(n, d, from, to, replace);
+                if (status == 0)
+                {
+                    // Windows already saw the move. A server entry uncovered
+                    // on the next listing must generate a separate addition.
+                    string source = from.TrimStart(Path.DirectorySeparatorChar);
+                    if (snapshots.TryGetValue(Path.GetDirectoryName(source) ?? "", out var snapshot))
+                        snapshot.Remove(source);
+                }
+                return status;
+            }
+        }
+        protected override void Staged() => Edited = true;
+    }
+}

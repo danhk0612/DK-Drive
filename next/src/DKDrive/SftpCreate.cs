@@ -1,0 +1,144 @@
+using System.Security.Cryptography;
+using System.Text;
+using Renci.SshNet;
+using Renci.SshNet.Common;
+
+namespace DKDrive;
+
+// Explicit create only. Never attach the write cache, replace a path or retry a mutation.
+internal static class SftpCreate
+{
+    internal sealed class Rejected(string message) : IOException(message);
+
+    internal static string RelativePath(Profile p, string value)
+    {
+        MountPlan.ValidateEndpoint(p);
+        var path = value.Replace('\\', '/');
+        if (p.Protocol != "SFTP" || string.IsNullOrWhiteSpace(p.Host) || string.IsNullOrWhiteSpace(p.User) ||
+            p.Folder.Contains('\\') || p.Folder.Split('/').Any(part => part is "." or "..") ||
+            path.Split('/').Any(part => MountPlan.AmbiguousWindowsName(part) || Encoding.UTF8.GetByteCount(part) > 255))
+            throw new IOException("드라이브 안의 폴더 경로와 새 이름을 확인하세요.");
+        for (int i = 0; i < path.Length;)
+        {
+            if (!Rune.TryGetRuneAt(path, i, out var rune)) throw new IOException("파일 이름의 문자를 확인하세요.");
+            i += rune.Utf16SequenceLength;
+        }
+        return path;
+    }
+
+    static PrivateKeyFile? OpenKey(string path, string secret)
+    {
+        if (path.Length == 0) return null;
+        try { return new PrivateKeyFile(path, secret); }
+        catch (Exception ex) when (ex is SshException or CryptographicException or FormatException
+            or System.Formats.Asn1.AsnContentException or ArgumentException or InvalidOperationException)
+        {
+            throw new MountPlan.ReadCredentialRejected();
+        }
+    }
+
+    static ServerIdentity? SavedKey(MountPlan plan, Profile p)
+    {
+        try { return ServerIdentity.ParseSaved(File.ReadAllText(plan.KnownHosts), p); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    static void CheckPending(MountPlan plan, Profile p)
+    {
+        try
+        {
+            if (PendingCache.HasPending(plan.WriteRoot(p)))
+                throw new Rejected("미전송 파일을 먼저 확인하세요. 서버에 새 항목을 만들지 않았습니다.");
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException || e is IOException and not Rejected)
+        {
+            throw new IOException("캐시 상태를 확인할 수 없어 생성을 중단했습니다.", e);
+        }
+    }
+
+    internal static void Create(MountPlan plan, Profile p, string secret, string value, bool folder,
+        CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        string relative = RelativePath(p, value);
+        var pin = SavedKey(plan, p) ?? throw new MountPlan.ReadHostKeyFailure(false);
+        CheckPending(plan, p);
+        var key = Convert.FromBase64String(pin.PublicKey);
+        var timeout = TimeSpan.FromSeconds(p.Timeout > 0 ? p.Timeout : 15);
+        bool submitted = false;
+        MountPlan.ReadHostKeyFailure? trustFailure = null;
+        try
+        {
+            using var privateKey = OpenKey(p.Key, secret);
+            using var client = privateKey == null
+                ? new SftpClient(p.Host.Trim('[', ']'), p.Port, p.User, secret)
+                : new SftpClient(p.Host.Trim('[', ']'), p.Port, p.User, privateKey);
+            client.ConnectionInfo.Timeout = client.OperationTimeout = timeout;
+            var algorithms = client.ConnectionInfo.HostKeyAlgorithms;
+            foreach (var name in algorithms.Keys.ToArray())
+                if (pin.Algorithm == "ssh-rsa" ? name is not ("rsa-sha2-512" or "rsa-sha2-256") : name != pin.Algorithm)
+                    algorithms.Remove(name);
+            if (algorithms.Count == 0) throw new MountPlan.ReadHostKeyFailure(false);
+            client.HostKeyReceived += (_, e) =>
+            {
+                var current = SavedKey(plan, p);
+                e.CanTrust = current == pin && CryptographicOperations.FixedTimeEquals(key, e.HostKey);
+                if (!e.CanTrust) trustFailure = new MountPlan.ReadHostKeyFailure(current != null);
+            };
+            client.Connect();
+            cancellation.ThrowIfCancellationRequested();
+            string parent = p.Folder.StartsWith('/') ? "/" : client.WorkingDirectory;
+            string Child(string name) => parent.TrimEnd('/') + "/" + name;
+            var parts = relative.Split('/');
+            foreach (string part in p.Folder.Split('/', StringSplitOptions.RemoveEmptyEntries).Concat(parts.SkipLast(1)))
+            {
+                cancellation.ThrowIfCancellationRequested();
+                parent = Child(part);
+                var entry = client.Get(parent);
+                if (entry.IsSymbolicLink || !entry.IsDirectory)
+                    throw new Rejected("일반 폴더 안에서만 새 항목을 만들 수 있습니다.");
+            }
+            string leaf = parts[^1], target = Child(leaf);
+            foreach (var file in client.ListDirectory(parent))
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (string.Equals(file.Name, leaf, StringComparison.OrdinalIgnoreCase))
+                    throw new Rejected("같은 이름의 항목이 있습니다. 다른 이름을 선택하세요.");
+            }
+            // Login and directory enumeration can outlive the original local checks.
+            cancellation.ThrowIfCancellationRequested();
+            CheckPending(plan, p);
+            var currentPin = SavedKey(plan, p);
+            if (currentPin != pin) throw new MountPlan.ReadHostKeyFailure(currentPin != null);
+            cancellation.ThrowIfCancellationRequested();
+            submitted = true;
+            if (folder) client.CreateDirectory(target);
+            else
+            {
+                // EXCL without truncation. Close can report a delayed rejection.
+                using var empty = client.Open(target, FileMode.CreateNew, FileAccess.Write);
+            }
+            // An idempotent MKDIR cannot establish which client created the directory.
+            client.Disconnect();
+            client.Connect();
+            var found = client.Get(target);
+            if (found.IsSymbolicLink || (folder ? !found.IsDirectory : !found.IsRegularFile || found.Length != 0))
+                throw new IOException("서버에 요청한 형식과 다른 항목이 있습니다. 직접 확인하세요.");
+        }
+        catch (Exception) when (trustFailure != null)
+        {
+            if (!submitted) throw trustFailure;
+            throw new IOException("생성 결과 미확인 · 서버 지문을 확인한 뒤 서버 폴더를 확인하세요.", trustFailure);
+        }
+        catch (MountPlan.ReadCredentialRejected) { throw; }
+        catch (SshAuthenticationException) when (!submitted) { throw new MountPlan.ReadCredentialRejected(); }
+        catch (Rejected) { throw; }
+        catch (MountPlan.ReadHostKeyFailure) { throw; }
+        catch (Exception ex) when (ex is SshException or System.Net.Sockets.SocketException or TimeoutException
+            or UnauthorizedAccessException or ArgumentException or CryptographicException or IOException or FormatException or NotSupportedException)
+        {
+            throw new IOException(submitted ? "생성 결과 미확인 · 다시 시도하기 전에 서버 폴더를 확인하세요."
+                : "SFTP 연결, 개인키와 폴더 접근 권한을 확인하세요.", ex);
+        }
+    }
+}

@@ -1,0 +1,62 @@
+using DKDrive;
+using System.Security.Cryptography;
+
+// A receipt proves the local bytes only. It is never permission to upload.
+sealed class Receipts(string state, Guid profile)
+{
+    readonly string stage = Path.Combine(state, "stage");
+    readonly string records = Directory.CreateDirectory(Path.Combine(state, "receipts")).FullName;
+
+    public static string Child(string root, string relative)
+    {
+        if (Path.IsPathRooted(relative) || relative.Split('\\').Any(MountPlan.AmbiguousWindowsName))
+            throw new IOException("Invalid relative path");
+        string path = Path.Combine(root, relative);
+        RecoveryItem.CheckWorkPath(root, path);
+        return path;
+    }
+
+    byte[] Binding(string name) => StageReceipt.Binding(profile, Path.GetFileName(state), name);
+
+    internal string Record(string name) => Child(records, Convert.ToHexString(Binding(name)));
+    // A previous file may have moved away from this name. Keep its receipt,
+    // but never let identical bytes prove a later save completed. Only use
+    // this for an unoccupied stage path, not an in-place edit or replacement.
+    internal bool PrepareNew(string name, string path)
+    {
+        try
+        {
+            if (File.Exists(path) || Directory.Exists(path)) return false;
+            string record = Record(name);
+            try { File.GetAttributes(record); }
+            catch (FileNotFoundException) { return true; }
+            string retired = Path.GetFileName(record) + "." + Guid.NewGuid().ToString("N");
+            File.Move(record, Child(records, retired), false);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    public Action<string> BeforeCommit;
+
+    public void Seal(string relative, FileStream file, string baseline)
+    {
+        string path = Child(stage, relative);
+        string record = Record(relative);
+        file.Flush(true);
+        using var source = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        // The first 32 bytes are always the staged file's digest. An optional
+        // second digest identifies the only server revision observed before edit.
+        byte[] digest = SHA256.HashData(source);
+        byte[] payload = baseline == null ? digest : [.. digest, .. Convert.FromHexString(baseline)];
+        byte[] bytes = ProtectedData.Protect(payload, Binding(relative), DataProtectionScope.CurrentUser);
+        var tmp = Child(records, Guid.NewGuid().ToString("N"));
+        using (var output = File.Open(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            output.Write(bytes);
+            output.Flush(true);
+        }
+        BeforeCommit?.Invoke(relative);
+        File.Move(tmp, record, true);
+    }
+}
