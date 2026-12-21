@@ -450,6 +450,19 @@ if (args.Length != 0 && args[0] == "--soak-watch")
     WatchChecks.Repeat(rounds);
     return;
 }
+if (args is ["--verify-notifications"])
+{
+    NotificationChecks.Run();
+    return;
+}
+if (args.Length != 0 && args[0] == "--soak-notifications")
+{
+    int rounds = 2000;
+    if (args.Length > 2 || args.Length == 2 && (!int.TryParse(args[1], out rounds) || rounds < 1))
+        throw new ArgumentException("Expected a positive notification count");
+    NotificationChecks.Repeat(rounds);
+    return;
+}
 if (args is ["--verify-watch"])
 {
     WatchChecks.Run();

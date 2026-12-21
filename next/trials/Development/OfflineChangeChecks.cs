@@ -22,6 +22,19 @@ internal static class OfflineChangeChecks
         byte version = 1;
         bool offline = false;
         var events = new List<NotifyInfo>();
+        var delivered = new List<NotifyInfo>();
+        using var queue = new PcDrive.ChangeQueue(() => 0, batch =>
+        {
+            delivered.AddRange(batch);
+            return 0;
+        }, () => 0);
+        queue.Start();
+        void VerifyDelivery()
+        {
+            queue.Completion.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            Check(!queue.Incomplete && delivered.SequenceEqual(events), "delivery differs from listing and read events");
+            delivered.Clear();
+        }
         Entry[] List(string dir) => dir switch
         {
             "" when offline => throw new IOException("root offline"),
@@ -39,7 +52,12 @@ internal static class OfflineChangeChecks
             temp.CreateSubdirectory("history").FullName, new Receipts(temp.FullName, profile.Id),
             List, (_, _, _) => throw new InvalidOperationException("unexpected disk read"), profile)
         {
-            ReportChanges = events.AddRange,
+            ReportChanges = batch =>
+            {
+                Check(batch.Length is > 0 and <= 512, "unbounded listing batch");
+                events.AddRange(batch);
+                queue.Enqueue(batch);
+            },
             FetchSmall = (_, _) => [version]
         };
         void Refresh(bool disconnected)
@@ -99,6 +117,7 @@ internal static class OfflineChangeChecks
         }
         finally { fs.Close(old, prior); }
 
+        VerifyDelivery();
         events.Clear();
         Refresh(false);
         ReadCurrent();
@@ -107,11 +126,13 @@ internal static class OfflineChangeChecks
         version = 0;
         Refresh(false);
         Check(events is [{ FileName: @"\A", Action: NotifyAction.Removed }], "parent removal");
+        VerifyDelivery();
         events.Clear();
         version = 3;
         Refresh(false);
         ReadCurrent();
         Check(events is [{ FileName: @"\A", Action: NotifyAction.Added }], "old subtree leaked into new folder");
+        VerifyDelivery();
         Check(fs.TryReserveReconnect(), "leaked handle");
         Console.WriteLine("PASS offline nested changes: 3000 removals, 3000 additions, 4000 resizes, one content change and clean reappearance");
     }

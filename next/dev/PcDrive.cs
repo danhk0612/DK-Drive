@@ -1,5 +1,6 @@
 using Fsp;
 using Info = Fsp.Interop.FileInfo;
+using NotifyInfo = Fsp.Interop.NotifyInfo;
 using System.Diagnostics;
 using System.Security.Cryptography;
 
@@ -53,6 +54,7 @@ sealed class PcDrive : IDisposable
     readonly string remote, controlToken, token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
     Reader? reader;
     FileSystemHost? host;
+    ChangeQueue? notifications;
     EditVolume? volume;
     public bool Attached => host != null;
     public bool HasLocalChanges => volume is { Edited: true } or { Failed: true };
@@ -62,7 +64,8 @@ sealed class PcDrive : IDisposable
         {
             TrialDrive.SpaceIssue.Cache => CacheWarning,
             TrialDrive.SpaceIssue.Disk => DiskWarning,
-            _ => volume?.Edited == true ? "PC 편집본 있음 · 서버 미전송" : IdleStatus
+            _ => (volume?.Edited == true ? "PC 편집본 있음 · 서버 미전송" : IdleStatus) +
+                (notifications?.Warning ?? "")
         };
     internal const string CacheWarning = "캐시 한도 초과 · 별도 저장 후 캐시를 늘리세요.";
     internal const string DiskWarning = "PC 공간 부족 · 공간 확보 후 다시 시도하세요.";
@@ -161,7 +164,8 @@ sealed class PcDrive : IDisposable
         volume = new EditVolume(stage, history, new Receipts(state, profile.Id), List, Fetch, profile)
         {
             CacheLimit = (long)profile.SizeGB << 30,
-            ReportChanges = QueueChanges,
+            ReportChanges = changes => notifications?.Enqueue(changes),
+            ReportRename = (from, to) => notifications?.Renamed(from, to),
             ReadToken = CurrentReadToken,
             FetchInSession = (name, size, token) => Read(token,
                 cancel => reader.FetchSmall(name, size, remote, control, controlToken, cancel))
@@ -185,13 +189,21 @@ sealed class PcDrive : IDisposable
             SectorSize = 512, SectorsPerAllocationUnit = 8, FileInfoTimeout = 0,
             CasePreservedNames = true, FlushAndPurgeOnCleanup = true, FileSystemName = "DK-Drive"
         };
+        notifications = new ChangeQueue(() => candidate.NotifyBegin(0), candidate.Notify, candidate.NotifyEnd);
         try
         {
             if (candidate.Mount(profile.Drive, null, false, 0) < 0)
                 throw new IOException("WinFsp 연결 실패 · 드라이브 문자를 확인하세요.");
+            notifications.Start();
             host = candidate;
         }
-        catch { candidate.Dispose(); throw; }
+        catch
+        {
+            notifications.Dispose();
+            notifications = null;
+            candidate.Dispose();
+            throw;
+        }
     }
 
     // Keep Windows callbacks local until the monitor verifies the SFTP root
@@ -276,37 +288,171 @@ sealed class PcDrive : IDisposable
         catch (IOException) { return false; }
     });
 
-    // Serialize batches outside filesystem callbacks. A rename may already
-    // own the driver lock. Never wait for it while holding the volume gate.
-    readonly object notificationGate = new();
-    Task notifications = Task.CompletedTask;
-    bool detached;
-
-    void QueueChanges(Fsp.Interop.NotifyInfo[] changes)
+    // Callbacks can hold both the volume gate and the driver's rename lock.
+    // Never call the host or wait for the worker under either gate or sync.
+    internal sealed class ChangeQueue(Func<int> begin, Func<NotifyInfo[], int> send, Func<int> end) : IDisposable
     {
-        lock (notificationGate)
-        {
-            if (detached) return;
-            notifications = notifications.ContinueWith(_ => SendChanges(changes),
-                CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default).Unwrap();
-        }
-    }
+        internal const int MaxCount = 65536, MaxChars = 4 * 1024 * 1024;
+        const int MaxBatch = 128, MaxBytes = 32 * 1024;
+        readonly object sync = new();
+        readonly Queue<NotifyInfo> pending = new();
+        readonly CancellationTokenSource stop = new();
+        Task worker = Task.CompletedTask;
+        int chars;
+        bool mounted, running, stopped;
+        volatile bool incomplete, broken;
+        internal bool Incomplete => incomplete;
+        internal string Warning => broken ? " · 알림 중단, 다시 연결 필요"
+            : incomplete ? " · 알림 누락 가능, 폴더 새로 고침 필요" : "";
+        internal Task Completion { get { lock (sync) return worker; } }
+        internal int PendingCount { get { lock (sync) return pending.Count; } }
 
-    async Task SendChanges(Fsp.Interop.NotifyInfo[] changes)
-    {
-        for (int attempt = 0; attempt < 10; attempt++)
+        // Mount can dispatch callbacks before the host is ready for Notify.
+        internal void Start()
         {
-            lock (notificationGate)
+            lock (sync)
             {
-                if (detached || host == null) return;
-                if (host.NotifyBegin(0) == 0)
+                mounted = true;
+                StartWorker();
+            }
+        }
+
+        void StartWorker()
+        {
+            if (!mounted || running || pending.Count == 0) return;
+            running = true;
+            worker = Task.Run(Drain);
+        }
+
+        internal void Enqueue(NotifyInfo[] changes)
+        {
+            lock (sync)
+            {
+                if (stopped || broken) return;
+                foreach (var item in changes)
                 {
-                    try { host.Notify(changes); }
-                    finally { host.NotifyEnd(); }
-                    return;
+                    // Do not let the WinFsp binding truncate a path.
+                    int length = item.FileName.Length;
+                    if (length > 2048 || pending.Count == MaxCount || chars + length > MaxChars)
+                    {
+                        incomplete = true;
+                        continue;
+                    }
+                    chars += length;
+                    pending.Enqueue(item);
+                }
+                StartWorker();
+            }
+        }
+
+        internal void Renamed(string from, string to)
+        {
+            lock (sync)
+            {
+                for (int i = pending.Count; i > 0; i--)
+                {
+                    var item = pending.Dequeue();
+                    if (item.FileName.Equals(from, StringComparison.OrdinalIgnoreCase) ||
+                        item.FileName.Equals(to, StringComparison.OrdinalIgnoreCase))
+                        chars -= item.FileName.Length;
+                    else pending.Enqueue(item);
                 }
             }
-            await Task.Delay(20).ConfigureAwait(false);
+        }
+
+        // Only take a batch after Begin excludes renames. While waiting,
+        // even the first item can still be invalidated by a successful move.
+        NotifyInfo[] TakeBatch()
+        {
+            lock (sync)
+            {
+                int count = 0, bytes = 0;
+                foreach (var item in pending)
+                {
+                    bytes += 24 + item.FileName.Length * 2; // includes header and alignment allowance
+                    if (bytes > MaxBytes) break;
+                    if (++count == MaxBatch) break;
+                }
+                var batch = new NotifyInfo[count];
+                for (int i = 0; i < count; i++)
+                {
+                    batch[i] = pending.Dequeue();
+                    chars -= batch[i].FileName.Length;
+                }
+                return batch;
+            }
+        }
+
+        async Task Drain()
+        {
+            int delay = 20;
+            while (true)
+            {
+                lock (sync)
+                {
+                    if (pending.Count == 0)
+                    {
+                        if (pending.Capacity > 4096) pending.TrimExcess();
+                        running = false;
+                        return;
+                    }
+                }
+                int status;
+                try { status = begin(); }
+                catch (Exception) { Fail(false); return; }
+                if (status == FileSystemBase.STATUS_CANT_WAIT)
+                {
+                    try { await Task.Delay(delay, stop.Token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { return; }
+                    delay = Math.Min(200, delay * 2);
+                    continue;
+                }
+                if (status != 0) { Fail(false); return; }
+                delay = 20;
+                bool ended = false;
+                try
+                {
+                    var batch = TakeBatch();
+                    if (batch.Length != 0 && send(batch) != 0) incomplete = true;
+                }
+                catch (Exception) { incomplete = true; } // delivery unknown, never replay
+                finally
+                {
+                    try { ended = end() == 0; }
+                    catch (Exception) { ended = false; }
+                }
+                // After a failed End the state of the driver's lock is unknown.
+                if (!ended) { Fail(true); return; }
+            }
+        }
+
+        void Fail(bool disable)
+        {
+            lock (sync)
+            {
+                incomplete = true;
+                broken = disable;
+                running = false;
+                pending.Clear();
+                chars = 0;
+            }
+        }
+
+        public void Dispose()
+        {
+            Task last;
+            bool cancel;
+            lock (sync)
+            {
+                cancel = !stopped;
+                stopped = true;
+                pending.Clear();
+                chars = 0;
+                last = worker;
+            }
+            if (cancel) stop.Cancel();
+            last.GetAwaiter().GetResult();
+            if (cancel) stop.Dispose();
         }
     }
 
@@ -321,7 +467,8 @@ sealed class PcDrive : IDisposable
         if (host == null) return;
         if (!volume!.BeginStop()) throw new IOException(CloseWriter);
         Pause();
-        lock (notificationGate) detached = true;
+        notifications?.Dispose();
+        notifications = null;
         host.Unmount();
         host.Dispose();
         host = null;
@@ -343,6 +490,7 @@ sealed class PcDrive : IDisposable
     {
         readonly DriveInfo disk = new(Path.GetPathRoot(stage)!);
         public required Action<Fsp.Interop.NotifyInfo[]> ReportChanges { get; init; }
+        public Action<string, string>? ReportRename { get; init; }
         readonly Dictionary<string, Dictionary<string, Entry>> snapshots = new(StringComparer.OrdinalIgnoreCase);
 
         readonly Dictionary<string, (Entry Entry, string Hash)> observations = new(StringComparer.Ordinal);
@@ -392,8 +540,15 @@ sealed class PcDrive : IDisposable
             snapshots.TryGetValue(dir, out var previous);
             snapshots[dir] = batch;
             if (previous == null) return;
-            List<Fsp.Interop.NotifyInfo> changes = [];
-            void Add(Entry entry, Fsp.Interop.NotifyAction action) => changes.Add(new()
+            List<NotifyInfo> changes = [];
+            void Record(NotifyInfo item)
+            {
+                changes.Add(item);
+                if (changes.Count < 512) return;
+                ReportChanges(changes.ToArray());
+                changes.Clear();
+            }
+            void Add(Entry entry, Fsp.Interop.NotifyAction action) => Record(new()
             {
                 FileName = @"\" + entry.Name,
                 Action = action,
@@ -407,7 +562,7 @@ sealed class PcDrive : IDisposable
                     old.Directory == current.Directory)
                 {
                     if (!old.Directory && (current.Size != old.Size || current.LastWrite != old.LastWrite))
-                        changes.Add(new()
+                        Record(new()
                         {
                             FileName = @"\" + current.Name,
                             Action = Fsp.Interop.NotifyAction.Modified,
@@ -826,8 +981,10 @@ sealed class PcDrive : IDisposable
                     // Windows already saw the move. A server entry uncovered
                     // on the next listing must generate a separate addition.
                     string source = from.TrimStart(Path.DirectorySeparatorChar);
-                    if (snapshots.TryGetValue(Path.GetDirectoryName(source) ?? "", out var snapshot))
-                        snapshot.Remove(source);
+                    if (snapshots.TryGetValue(Path.GetDirectoryName(source) ?? "", out var snapshot) &&
+                        snapshot.Remove(source, out var old))
+                        observations.Remove(old.Name);
+                    ReportRename?.Invoke(from, to);
                 }
                 return status;
             }
