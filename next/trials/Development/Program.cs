@@ -8,55 +8,243 @@ static void Check(bool ok, string step)
     if (!ok) throw new IOException(step);
 }
 
-static void CheckRefresh(string stage, string history, string reads, Receipts receipts, Profile profile)
+static void CheckInterruptedSave(string mode)
+{
+    var temp = Directory.CreateTempSubdirectory("dk-save-");
+    try
+    {
+        var profile = new Profile { Drive = "U:", Host = "test.invalid", User = "test" };
+        var plan = new MountPlan("", temp.FullName, "");
+        var state = plan.CachePath(profile);
+        var stage = Directory.CreateDirectory(Path.Combine(state, "stage")).FullName;
+        var history = Directory.CreateDirectory(Path.Combine(state, "history")).FullName;
+        var receipts = new Receipts(state, profile.Id);
+        var fs = new PcDrive.EditVolume(stage, history, receipts, _ => [],
+            (_, _, _) => throw new IOException("unexpected download"), profile)
+            { ReportChanges = _ => { }, CacheLimit = mode == "rejected" ? 4095 : long.MaxValue };
+        fs.LoadRoot();
+        const string path = @"\report.txt", draft = @"\draft.tmp";
+        List<RecoveryItem> Review() => PendingCache.ForReview(plan.WriteRoot(profile), state);
+        void Write(object node, object handle, byte value)
+        {
+            var data = Marshal.AllocHGlobal(1);
+            try
+            {
+                Marshal.WriteByte(data, value);
+                Check(fs.Write(node, handle, data, 0, 1, false, false, out var written, out _) == 0 && written == 1,
+                    "write failed");
+            }
+            finally { Marshal.FreeHGlobal(data); }
+        }
+        void Create(string name)
+        {
+            Check(fs.Create(name, 0, 3, 0, null, 0, out var n, out var d, out _, out _) == 0, "create");
+            try { Write(n, d, 77); fs.Cleanup(n, d, name, 0); }
+            finally { fs.Close(n, d); }
+        }
+        if (mode == "renamed")
+        {
+            Check(fs.Create(draft, 0, 3, 0, null, 0, out var a, out var first, out _, out _) == 0, "create");
+            object b = null, second = null;
+            try
+            {
+                Write(a, first, 77);
+                Check(fs.Rename(a, first, draft, path, true) == 0, "writer rename");
+                Check(fs.Open(path, 0, 3, out b, out second, out _, out _) == 0, "second writer");
+                Write(b, second, 88);
+            }
+            finally { fs.Close(a, first); }
+            try { fs.Cleanup(b, second, path, 0); }
+            finally { fs.Close(b, second); }
+            Check(PcDrive.CanResume(plan, profile, Review()) && File.ReadAllBytes(stage + path) is [88],
+                "already sealed writer cancelled another save");
+            Console.WriteLine("PASS closing a writer after successful rename preserves the next writer's save");
+            return;
+        }
+        if (mode == "rejected")
+        {
+            Check(fs.Create(path, 0, 3, 0, null, 0, out var a, out var first, out _, out _) == 0, "create");
+            try
+            {
+                Write(a, first, 77);
+                Check(fs.Flush(a, first, out _) == 0, "flush");
+                Check(fs.Open(path, 0, 3, out var b, out var second, out _, out _) == 0, "overwrite open");
+                try { Check(fs.Overwrite(b, second, 0, false, 0, out _) < 0, "history limit ignored"); }
+                finally { fs.Close(b, second); }
+                fs.Cleanup(a, first, path, 0);
+            }
+            finally { fs.Close(a, first); }
+            Check(PcDrive.CanResume(plan, profile, Review()) && File.ReadAllBytes(stage + path) is [77],
+                "rejected overwrite invalidated another writer");
+            Console.WriteLine("PASS rejected overwrite does not invalidate the successful writer");
+            return;
+        }
+        Create(path);
+        if (mode == "locked")
+        {
+            using (File.OpenRead(receipts.Record("report.txt")))
+            {
+                Check(fs.Open(path, 0, 3, out var n, out var d, out _, out _) == 0, "locked open");
+                try { Check(fs.Overwrite(n, d, 0, false, 0, out _) < 0, "locked receipt ignored"); }
+                finally { fs.Close(n, d); }
+            }
+            Check(PcDrive.CanResume(plan, profile, Review()) && File.ReadAllBytes(stage + path) is [77],
+                "locked receipt lost the saved version");
+            Console.WriteLine("PASS locked receipt prevents truncation and preserves the last save");
+            return;
+        }
+        bool move = mode is "replace" or "writer-replace";
+        bool close = mode is "close" or "shared-close";
+        if (move) Create(draft);
+        byte value = mode == "cleanup" ? (byte)99 : (byte)77;
+        Check(fs.Open(move ? draft : path, 0, mode == "replace" ? 0x110080u : 3u, out var node, out var file, out _, out _) == 0,
+            "reopen");
+        object other = null, idle = null;
+        if (mode == "shared-close")
+            Check(fs.Open(path, 0, 3, out other, out idle, out _, out _) == 0, "second writer");
+        receipts.BeforeCommit = _ => throw new OperationCanceledException();
+        try
+        {
+            if (mode == "writer-replace") Write(node, file, value);
+            if (move) fs.Rename(node, file, draft, path, true);
+            else
+            {
+                Write(node, file, value);
+                if (!close) fs.Cleanup(node, file, path, 0);
+            }
+            Check(close, "missed interruption");
+        }
+        catch (OperationCanceledException) when (!close) { }
+        finally
+        {
+            receipts.BeforeCommit = null;
+            if (mode == "writer-replace") fs.Cleanup(node, file, path, 0);
+            fs.Close(node, file);
+            if (idle != null) { fs.Cleanup(other, idle, path, 0); fs.Close(other, idle); }
+        }
+        void Held()
+        {
+            var items = Review();
+            Check(items.Count == 2 && !PcDrive.CanResume(plan, profile, items) &&
+                File.ReadAllBytes(items.Single(i => i.PreviousEdit).PathOnDisk) is [77] &&
+                File.ReadAllBytes(items.Single(i => i.UnconfirmedStage(plan, profile)).PathOnDisk).Single() == value,
+                mode + " reused a receipt after interruption");
+        }
+        Held();
+        Check(fs.Open(path, 0, 3, out node, out file, out _, out _) == 0, "no-op open");
+        try { fs.Cleanup(node, file, path, 0); }
+        finally { fs.Close(node, file); }
+        Held();
+        Check(fs.Open(path, 0, 0x110080, out node, out file, out _, out _) == 0, "rename-only open");
+        try { Check(fs.Rename(node, file, path, draft, false) < 0, "rename certified an interrupted save"); }
+        finally { fs.Close(node, file); }
+        Held();
+        Check(fs.Open(path, 0, 3, out node, out file, out _, out _) == 0, "retry open");
+        try { Write(node, file, 88); fs.Cleanup(node, file, path, 0); }
+        finally { fs.Close(node, file); }
+        Check(PcDrive.CanResume(plan, profile, Review()) && File.ReadAllBytes(stage + path) is [88],
+            "completed retry remained blocked");
+        Console.WriteLine($"PASS {mode} interruption stays unconfirmed until an actual new save");
+    }
+    finally { temp.Delete(true); }
+}
+
+static void CheckRefresh(string stage, string history, string reads, Receipts receipts, Profile profile, int cycles)
 {
     const string name = @"\read.bin";
     byte[] remote = new byte[65537];
+    Action refreshDuringRead = null;
+    byte[] Receive(CancellationToken cancel)
+    {
+        var data = remote.ToArray();
+        if (refreshDuringRead != null)
+        {
+            refreshDuringRead();
+            if (cancel.CanBeCanceled) Check(cancel.IsCancellationRequested, "obsolete download not cancelled");
+        }
+        // Emulate an old response that completed just before cancellation.
+        return data;
+    }
     var fs = new PcDrive.EditVolume(stage, history, receipts,
-        _ => [new Entry("read.bin", false, remote.Length, 1)], (_, _, _) =>
+        _ => [new Entry("read.bin", false, remote.Length, 1)], (_, _, cancel) =>
         {
             var path = Path.Combine(reads, Guid.NewGuid().ToString("N"));
-            File.WriteAllBytes(path, remote);
-            return new Downloaded(path, Convert.ToHexString(SHA256.HashData(remote)));
+            var data = Receive(cancel);
+            File.WriteAllBytes(path, data);
+            return new Downloaded(path, Convert.ToHexString(SHA256.HashData(data)));
         }, profile)
     {
-        FetchSmall = (_, _) => remote.ToArray(),
+        FetchSmall = (_, _) => Receive(default),
         ReportChanges = _ => { },
         CacheLimit = 4 << 20
     };
     fs.LoadRoot();
-    static bool Matches(object handle, byte[] expected)
+    bool Matches(object node, object handle, byte[] expected)
     {
-        if (handle is byte[] bytes) return bytes.AsSpan().SequenceEqual(expected);
-        var stream = (FileStream)handle;
-        stream.Position = 0;
-        return SHA256.HashData(stream).SequenceEqual(SHA256.HashData(expected));
+        // Exercise the actual read callback, including partial last blocks and EOF.
+        const int block = 16381;
+        var buffer = Marshal.AllocHGlobal(block);
+        try
+        {
+            byte[] actual = new byte[expected.Length];
+            for (int offset = 0; offset < actual.Length;)
+            {
+                int status = fs.Read(node, handle, buffer, (ulong)offset, block, out uint count);
+                if (status != 0 || count == 0 || count > block || count > actual.Length - offset) return false;
+                Marshal.Copy(buffer, actual, offset, (int)count);
+                offset += (int)count;
+            }
+            return fs.Read(node, handle, buffer, (ulong)actual.Length, block, out var end) == unchecked((int)0xc0000011) &&
+                end == 0 && SHA256.HashData(actual).SequenceEqual(SHA256.HashData(expected));
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
     }
-    foreach (int length in new[] { 65537, 65536, 65536, 0, 131072 })
+    int[] sizes = [65537, 65536, 65536, 0, 131072];
+    for (int i = 0; i < cycles * sizes.Length; i++)
     {
+        int length = sizes[i % sizes.Length];
         Check(fs.Open(name, 0, 1, out var oldNode, out var old, out _, out _) == 0, "first open");
         try
         {
             var previous = remote;
             remote = new byte[length];
-            if (length != 0)
-                remote[0] = remote[length / 2] = remote[^1] = (byte)(previous.FirstOrDefault() + 1);
+            new Random(i).NextBytes(remote);
             fs.RefreshListing();
             Check(fs.Open(name, 0, 1, out var node, out var current, out var info, out _) == 0, "open after refresh");
             try
             {
-                Check(info.FileSize == (ulong)length && Matches(current, remote) && Matches(old, previous),
+                Check(info.FileSize == (ulong)length && Matches(node, current, remote) && Matches(oldNode, old, previous),
                     "refresh mixed old and new contents");
             }
             finally { fs.Close(node, current); }
         }
         finally { fs.Close(oldNode, old); }
     }
+    foreach (int length in new[] { 65536, 65537 })
+    {
+        remote = new byte[length];
+        fs.RefreshListing();
+        int remaining = 2;
+        refreshDuringRead = () =>
+        {
+            remote[0]++;
+            fs.RefreshListing();
+            if (--remaining == 0) refreshDuringRead = null;
+        };
+        Check(fs.Open(name, 0, 1, out _, out _, out _, out _) < 0 && remaining == 0,
+            "second stale response was returned or retried indefinitely");
+        Check(fs.Open(name, 0, 1, out var node, out var handle, out _, out _) == 0, "stable reopen");
+        try { Check(Matches(node, handle, remote), "obsolete response became the cached copy"); }
+        finally { fs.Close(node, handle); }
+    }
+    Console.WriteLine("PASS late memory and disk responses are discarded, retry is bounded and stable reopen succeeds");
     fs.ReleaseReads();
     Check(!Directory.EnumerateFiles(reads).Any() && !Directory.EnumerateFiles(stage).Any(), "read left a copy");
-    Console.WriteLine("PASS refreshed memory and disk reads preserve open handles across five version changes");
+    Console.WriteLine($"PASS memory and disk read callbacks preserve open handles across {cycles * sizes.Length} changes");
 }
 
+foreach (string mode in new[] { "locked", "rejected", "renamed", "shared-close", "replace", "writer-replace", "cleanup", "close" })
+    CheckInterruptedSave(mode);
 var root = Directory.CreateTempSubdirectory("dk-development-");
 try
 {
@@ -68,7 +256,7 @@ try
     var history = Area("history");
     var reads = Area("reads");
     var receipts = new Receipts(state, profile.Id);
-    CheckRefresh(stage, history, reads, receipts, profile);
+    CheckRefresh(stage, history, reads, receipts, profile, args is ["--repeat-refresh"] ? 100 : 1);
     List<RecoveryItem> Pending() => PendingCache.ForReview(plan.WriteRoot(profile), state);
     const string draft = @"\draft.tmp", report = @"\report.txt";
     using var fetching = new ManualResetEventSlim();
@@ -158,11 +346,25 @@ try
     Console.WriteLine("PASS restored edit shadows remote file, history quota preserves both files");
 
     fs = OpenVolume(items);
+    // RestoreLocal has not opened the destination yet. Even if its first
+    // replacement fails after retiring the receipt, a rename cannot seal it.
+    using (File.Open(stage + report, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+    {
+        Check(Replace() < 0, "locked destination was replaced");
+    }
+    Check(!PcDrive.CanResume(plan, profile, Pending()) && File.ReadAllBytes(stage + report) is [77] &&
+        File.ReadAllBytes(stage + draft) is [99], "locked replacement lost a version");
+    Check(fs.Open(report, 0, 0x110080, out node, out file, out _, out _) == 0, "restore rename open");
+    try { Check(fs.Rename(node, file, report, @"\other.txt", false) < 0, "locked replacement certified by rename"); }
+    finally { fs.Close(node, file); }
+    Console.WriteLine("PASS locked destination keeps both files and cannot be confirmed by rename");
     receipts.BeforeCommit = _ => throw new OperationCanceledException();
     try { Replace(); throw new IOException("receipt interruption missed"); }
     catch (OperationCanceledException) { }
     fs.ReleaseReads();
 
+    using (File.Open(stage + report, FileMode.Open, FileAccess.Read, FileShare.None))
+        Check(Pending().Any(item => item.PreviousEdit), "locked edit hid the previous save");
     items = Pending();
     Check(items.Count == 2 && !PcDrive.CanResume(plan, profile, items), "interrupted replacement resumed");
     var previous = items.Single(item => item.PreviousEdit);

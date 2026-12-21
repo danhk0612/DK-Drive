@@ -414,6 +414,21 @@ record RecoveryItem(string PathOnDisk, string Name, bool Complete, string Reason
 // outside the mount, stop and replay paths, which must still see pending data.
 sealed record StageReceipt(string? Baseline)
 {
+    internal const string PreviousSuffix = ".previous";
+
+    static FileStream OpenRecord(string root, string record, out bool historyOnly)
+    {
+        historyOnly = false;
+        RecoveryItem.CheckWorkPath(root, record);
+        try { return File.OpenRead(record); }
+        catch (FileNotFoundException)
+        {
+            historyOnly = true;
+            RecoveryItem.CheckWorkPath(root, record + PreviousSuffix);
+            return File.OpenRead(record + PreviousSuffix);
+        }
+    }
+
     internal static byte[] Binding(Guid profile, string target, string name) =>
         SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{profile:N}\0{target}\0{name}"));
 
@@ -442,19 +457,17 @@ sealed record StageReceipt(string? Baseline)
             cancellation.ThrowIfCancellationRequested();
             byte[] binding = Binding(profile, parts[0], item.Name);
             string record = Path.Combine(profileRoot, parts[0], "receipts", Convert.ToHexString(binding));
-            RecoveryItem.CheckWorkPath(item.CacheBase, record);
-            byte[] payload;
-            using (var file = File.OpenRead(record))
-            {
-                if (file.Length is < 1 or > 4096) return item;
-                byte[] encrypted = new byte[(int)file.Length];
-                file.ReadExactly(encrypted);
-                payload = ProtectedData.Unprotect(encrypted, binding, DataProtectionScope.CurrentUser);
-            }
+            using var file = OpenRecord(item.CacheBase, record, out bool historyOnly);
+            if (file.Length is < 1 or > 4096) return item;
+            byte[] encrypted = new byte[(int)file.Length];
+            file.ReadExactly(encrypted);
+            var payload = ProtectedData.Unprotect(encrypted, binding, DataProtectionScope.CurrentUser);
             if (payload.Length is not (32 or 64)) return item;
-            using var source = item.OpenSource();
-            byte[] digest = RecoveryItem.ReviewHash(source, cancellation);
-            if (!CryptographicOperations.FixedTimeEquals(payload.AsSpan(0, 32), digest))
+            // A history receipt can never prove the current file. Its lock
+            // or size must not prevent verification of the saved snapshot.
+            using var source = historyOnly ? null : item.OpenSource();
+            byte[]? digest = source == null ? null : RecoveryItem.ReviewHash(source, cancellation);
+            if (digest == null || !CryptographicOperations.FixedTimeEquals(payload.AsSpan(0, 32), digest))
             {
                 // The current bytes remain incomplete. Only a prior snapshot
                 // matching the protected receipt for this exact path can be exported.

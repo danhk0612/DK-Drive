@@ -120,12 +120,13 @@ sealed partial class Mount : IDisposable
         ClassifyFailure(line[MountPlan.DiagnosticOffset(line)..]);
     }
 
-    void ClassifyFailure(string line)
+    void ClassifyFailure(string line, bool rootListing = false)
     {
         if (line.Contains("connection refused") || line.Contains("i/o timeout") || line.Contains("no such host") ||
             line.Contains("network is unreachable") || line.Contains("connectex:") || line.Contains("connection reset") ||
             line.Contains("connection lost", StringComparison.OrdinalIgnoreCase) || line.Contains("forcibly closed"))
             ReportNetworkFailure();
+        const string folderDenied = "접근이 거부되었습니다. 계정의 폴더 권한을 확인하세요.";
         bool Has(string message) => line.Contains(message, StringComparison.OrdinalIgnoreCase);
         if (Has("knownhosts: key mismatch"))
             ReportTrustFailure("등록한 서버 지문과 다릅니다. 연결을 중지했습니다. 관리자에게 확인하세요.", KeyWarning.Mismatch);
@@ -139,11 +140,14 @@ sealed partial class Mount : IDisposable
         else if (Has("x509:") || (Has("tls:") && Has("certificate")) || Has("certificate verify failed") ||
             Has("certificate signed by") || Has("certificate has expired") || Has("certificate is not valid"))
             ReportTrustFailure("서버 인증서와 주소를 확인하세요.");
-        else if (Has("403 Forbidden")) ReportTrustFailure("접근이 거부되었습니다. 계정의 폴더 권한을 확인하세요.");
+        else if (Has("403 Forbidden")) ReportTrustFailure(folderDenied);
         else if (Has("failed to read private key file"))
             ReportTrustFailure("개인키 파일 경로와 읽기 권한을 확인하세요.");
         else if (Has("unable to authenticate") || Has("failed to authenticate") || Has("401 Unauthorized"))
             ReportTrustFailure(CredentialFailure);
+        // An unreadable SFTP file does not imply that the drive root is inaccessible.
+        else if (rootListing && (Has("permission denied") || Has("SSH_FX_PERMISSION_DENIED")))
+            ReportTrustFailure(folderDenied);
     }
 
     internal static bool? CheckRoot(string drive)
@@ -307,7 +311,12 @@ sealed partial class Mount : IDisposable
 
         using var refresh = await rc.PostAsync("vfs/refresh", null);
         refresh.EnsureSuccessStatusCode();
-        var data = RcReply(await refresh.Content.ReadAsByteArrayAsync());
+        return CheckRootRefresh(await refresh.Content.ReadAsByteArrayAsync());
+    }
+
+    internal bool CheckRootRefresh(byte[] response)
+    {
+        var data = RcReply(response);
         if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty("result", out var result) ||
             result.ValueKind != JsonValueKind.Object || !result.TryGetProperty("", out var root) ||
             RcText(root) is not string status) return false;
@@ -315,7 +324,7 @@ sealed partial class Mount : IDisposable
 
         // vfs/refresh may return HTTP 200 with a TLS or login failure only
         // in the root result. Never treat that text as a startup endpoint.
-        ClassifyFailure(status);
+        ClassifyFailure(status, rootListing: true);
         return false;
     }
 

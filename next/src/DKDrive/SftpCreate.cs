@@ -10,19 +10,30 @@ internal static class SftpCreate
 {
     internal sealed class Rejected(string message) : IOException(message);
 
+    static bool ValidText(string value)
+    {
+        // A lone surrogate would be encoded as a different server path.
+        for (int i = 0; i < value.Length;)
+        {
+            if (!Rune.TryGetRuneAt(value, i, out var rune)) return false;
+            i += rune.Utf16SequenceLength;
+        }
+        return true;
+    }
+
+    internal static bool ValidFolder(string folder) => ValidText(folder) && !folder.Contains('\\') &&
+        !folder.Split('/').Any(part => part is "." or "..");
+
+    internal static bool ValidName(string name) => !MountPlan.AmbiguousWindowsName(name) &&
+        ValidText(name) && Encoding.UTF8.GetByteCount(name) <= 255;
+
     internal static string RelativePath(Profile p, string value)
     {
         MountPlan.ValidateEndpoint(p);
         var path = value.Replace('\\', '/');
         if (p.Protocol != "SFTP" || string.IsNullOrWhiteSpace(p.Host) || string.IsNullOrWhiteSpace(p.User) ||
-            p.Folder.Contains('\\') || p.Folder.Split('/').Any(part => part is "." or "..") ||
-            path.Split('/').Any(part => MountPlan.AmbiguousWindowsName(part) || Encoding.UTF8.GetByteCount(part) > 255))
+            !ValidFolder(p.Folder) || path.Split('/').Any(part => !ValidName(part)))
             throw new IOException("드라이브 안의 폴더 경로와 새 이름을 확인하세요.");
-        for (int i = 0; i < path.Length;)
-        {
-            if (!Rune.TryGetRuneAt(path, i, out var rune)) throw new IOException("파일 이름의 문자를 확인하세요.");
-            i += rune.Utf16SequenceLength;
-        }
         return path;
     }
 

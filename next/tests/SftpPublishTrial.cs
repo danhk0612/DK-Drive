@@ -15,6 +15,8 @@ internal sealed class SftpPublishTrial
     readonly string scratch;
     readonly Guid id = Guid.NewGuid();
     public string? Journal { get; private set; }
+    // The caller must validate the host key on both connections.
+    internal SftpClient? VerificationClient { get; init; }
     sealed record Access([property: JsonRequired] int Owner, [property: JsonRequired] int Group, [property: JsonRequired] int Mode);
     readonly Access? originalAccess;
     sealed record Entry(string Target, Guid Id, byte[] Original, byte[] Edited, Access? OriginalAccess)
@@ -24,15 +26,23 @@ internal sealed class SftpPublishTrial
         public Access? NewFileAccess { get; init; }
     }
 
-    byte[] Record(string recoveryCopy, Entry entry, bool intent = false)
+    FileStream? Record(string recoveryCopy, Entry entry, bool intent = false)
     {
         var path = recoveryCopy + "." + id.ToString("N") + (intent ? ".intent" : ".json");
         var bytes = JsonSerializer.SerializeToUtf8Bytes(entry with { Stage = intent ? "intent" : "prepared" });
-        using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        file.Write(bytes);
-        file.Flush(true);
+        var held = WriteAndHold(path, bytes);
         Journal = path;
-        return bytes;
+        return held;
+    }
+
+    internal static FileStream? WriteAndHold(string path, byte[] bytes)
+    {
+        using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            file.Write(bytes);
+            file.Flush(true);
+        }
+        return HoldRecord(path, bytes);
     }
 
     // Reopen with read sharing only. Verify the exact bytes across the close/open gap.
@@ -79,8 +89,7 @@ internal sealed class SftpPublishTrial
 
     public SftpPublishTrial(SftpClient client, string directory, string name, bool newFile)
     {
-        if (!directory.StartsWith('/') || directory.Split('/').Any(s => s is "." or "..") ||
-            name.Length == 0 || name is "." or ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        if (!directory.StartsWith('/') || !SftpCreate.ValidFolder(directory) || !SftpCreate.ValidName(name))
             throw new ArgumentException("시험 파일 경로를 확인하세요.");
         this.client = client;
         target = directory.TrimEnd('/') + "/" + name;
@@ -106,8 +115,7 @@ internal sealed class SftpPublishTrial
 
     static Entry? ReadEntry(string directory, string name, string journal, Stream prepared, Stream? started)
     {
-        if (!directory.StartsWith('/') || directory.Split('/').Any(s => s is "." or "..") ||
-            name.Length == 0 || name is "." or ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+        if (!directory.StartsWith('/') || !SftpCreate.ValidFolder(directory) || !SftpCreate.ValidName(name) ||
             !Guid.TryParseExact(Path.GetExtension(Path.GetFileNameWithoutExtension(journal)).TrimStart('.'), "N", out var id))
             return null;
         Entry? entry;
@@ -239,38 +247,49 @@ internal sealed class SftpPublishTrial
     public bool Publish(string recoveryCopy, Action? beforeBackup = null, Action? beforeRename = null,
         Action? afterCreate = null)
     {
+        var check = VerificationClient;
+        if (check == null || ReferenceEquals(client, check) || !check.IsConnected ||
+            check.ConnectionInfo.Host != client.ConnectionInfo.Host ||
+            check.ConnectionInfo.Port != client.ConnectionInfo.Port ||
+            check.ConnectionInfo.Username != client.ConnectionInfo.Username) return false;
         using var local = File.Open(recoveryCopy, FileMode.Open, FileAccess.Read, FileShare.Read);
         var expected = SHA256.HashData(local);
         if (!Unchanged()) return false;
         // CheckRename itself creates two remote siblings. Persist the ID first.
         var entry = new Entry(target, id, baseline ?? [], expected, originalAccess);
-        var intent = Record(recoveryCopy, entry, intent: true);
-        using var started = HoldRecord(Journal!, intent);
+        using var started = Record(recoveryCopy, entry, intent: true);
         if (started == null) return false;
         if (client.Exists(Upload) || client.Exists(Backup) || !CheckRename(client, scratch)) return false;
         local.Position = 0;
         Access? uploadAccess;
-        byte[]? created = null;
-        using (var output = client.Open(Upload, FileMode.CreateNew, FileAccess.Write))
+        FileStream? prepared = null;
+        try
         {
-            afterCreate?.Invoke();
-            uploadAccess = ReadAccess(client, Upload);
-            if (uploadAccess == null || (originalAccess != null && uploadAccess != originalAccess)) return false;
-            if (baseline == null)
-                created = Record(recoveryCopy, entry with { NewFileAccess = uploadAccess });
-            local.CopyTo(output);
+            using (var output = client.Open(Upload, FileMode.CreateNew, FileAccess.Write))
+            {
+                afterCreate?.Invoke();
+                uploadAccess = ReadAccess(client, Upload);
+                if (uploadAccess == null || (originalAccess != null && uploadAccess != originalAccess)) return false;
+                if (baseline == null)
+                {
+                    // Protect the new-file record before sending the first byte.
+                    prepared = Record(recoveryCopy, entry with { NewFileAccess = uploadAccess });
+                    if (prepared == null) return false;
+                }
+                local.CopyTo(output);
+            }
+            bool UploadIntact() => ReadAccess(client, Upload) == uploadAccess && Digest(Upload).SequenceEqual(expected);
+            if (!UploadIntact() || !Unchanged()) return false;
+            prepared ??= Record(recoveryCopy, entry);
+            if (prepared == null || !check.IsConnected) return false;
+            bool OriginalIntact(string path) => client.Exists(path) && ReadAccess(client, path) == originalAccess &&
+                Digest(path).SequenceEqual(baseline!);
+            if (!TryPublishNames(target, Upload, Backup, baseline != null, client.Exists, OriginalIntact, UploadIntact,
+                (from, to) => client.RenameFile(from, to, false), beforeBackup, beforeRename)) return false;
+            return Journal != null &&
+                Recheck(check, target[..target.LastIndexOf('/')] + "/", Path.GetFileName(target), Journal) == Review.Published;
         }
-        bool UploadIntact() => ReadAccess(client, Upload) == uploadAccess && Digest(Upload).SequenceEqual(expected);
-        if (!UploadIntact() || !Unchanged()) return false;
-        var bytes = created ?? Record(recoveryCopy, entry);
-        using var prepared = HoldRecord(Journal!, bytes);
-        if (prepared == null) return false;
-        bool OriginalIntact(string path) => client.Exists(path) && ReadAccess(client, path) == originalAccess &&
-            Digest(path).SequenceEqual(baseline!);
-        if (!TryPublishNames(target, Upload, Backup, baseline != null, client.Exists, OriginalIntact, UploadIntact,
-            (from, to) => client.RenameFile(from, to, false), beforeBackup, beforeRename)) return false;
-        return Journal != null &&
-            Recheck(client, target[..target.LastIndexOf('/')] + "/", Path.GetFileName(target), Journal) == Review.Published;
+        finally { prepared?.Dispose(); }
     }
 
     internal static bool TryPublishNames(string target, string upload, string backup, bool replace,

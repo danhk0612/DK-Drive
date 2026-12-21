@@ -480,6 +480,31 @@ public class MountTests
     }
 
     [Theory]
+    [InlineData("sftp: \"Permission denied\" (SSH_FX_PERMISSION_DENIED)")]
+    [InlineData("SSH_FX_PERMISSION_DENIED")]
+    [InlineData("permission denied")]
+    public void OnlyRootPermissionDenialStopsAutomaticChecks(string error)
+    {
+        using var mount = new Mount();
+        int observed = mount.FailureVersion;
+        mount.ReadErrorLine($"ERROR : file.txt: Failed to open: {error}");
+        Assert.Null(mount.TrustFailure);
+        Assert.Equal(observed, mount.FailureVersion);
+
+        var response = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            result = new Dictionary<string, string> { [""] = error }
+        });
+        Assert.False(mount.CheckRootRefresh(response));
+        Assert.Contains("접근이 거부", mount.TrustFailure);
+        Assert.False(mount.CredentialRejected);
+        Assert.False(mount.HostKeyReview);
+        Assert.False(mount.NetworkFailure);
+        Assert.False(mount.TryClearFailure(observed));
+        Assert.True(mount.TryClearFailure(mount.FailureVersion));
+    }
+
+    [Theory]
     [InlineData("KNOWNHOSTS: KEY IS UNKNOWN", "지문")]
     [InlineData("ssh: NO COMMON ALGORITHM FOR HOST KEY", "지문")]
     [InlineData("knownhosts: key is revoked", "지문")]
@@ -489,6 +514,7 @@ public class MountTests
     [InlineData("ERROR : file: Failed to open: knownhosts: key mismatch", "등록한 서버 지문")]
     [InlineData("tls: failed to verify certificate", "인증서")]
     [InlineData("403 FORBIDDEN", "접근")]
+    [InlineData("failed to read private key file: permission denied", "개인키 파일")]
     [InlineData("401 UNAUTHORIZED", "인증에 실패")]
     [InlineData("SSH: UNABLE TO AUTHENTICATE", "인증에 실패")]
     [InlineData("failed to parse private key file: x509: decryption password incorrect", "인증에 실패")]

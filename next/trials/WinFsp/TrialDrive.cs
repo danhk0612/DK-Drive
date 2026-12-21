@@ -13,22 +13,28 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
 {
     protected sealed record AttributesOnly(long Size);
 
+    enum SaveState { Clean, Dirty, Unconfirmed }
+
     sealed class Node(string name, bool directory)
     {
         public string Name = name;
         public bool Directory = directory;
         public ulong LastWrite;
-        public bool Dirty;
+        public SaveState Save;
+        public bool Dirty => Save == SaveState.Dirty;
         public long FlushedLength;
-        public void Changed()
+        public void Changed(FileStream writer)
         {
-            Dirty = true;
+            Writers[writer] = true;
+            Save = SaveState.Dirty;
             LastWrite = (ulong)DateTime.UtcNow.ToFileTimeUtc();
         }
         public string Seed;
         public string Preview;
         public long OpenGeneration;
-        public readonly HashSet<FileStream> Writers = [];
+        // A rejected overwrite may close without Cleanup. Track which handles
+        // actually changed bytes so an idle handle cannot cancel another save.
+        public readonly Dictionary<FileStream, bool> Writers = [];
         public bool Linked = true;
     }
     readonly Dictionary<string, Entry> entries = new(StringComparer.OrdinalIgnoreCase);
@@ -485,15 +491,21 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         else original.TryAdd(name, hash);
     }
 
+    Node GetNode(string name)
+    {
+        if (nodes.TryGetValue(name, out var node)) return node;
+        bool dir = name.Length == 0 || entries[name].Directory;
+        return nodes[name] = new Node(name, dir) { LastWrite = name.Length == 0 ? 0 : entries[name].LastWrite };
+    }
+
     int OpenFile(string raw, uint access, out object n, out object d, out Info info, bool retryLength)
     {
         n = d = null;
         info = default;
         string name = Resolve(raw);
         if (name == null || name.Length > 0 && !entries.ContainsKey(name)) return STATUS_OBJECT_NAME_NOT_FOUND;
-        bool dir = name.Length == 0 || entries[name].Directory;
-        if (!nodes.TryGetValue(name, out var node))
-            nodes[name] = node = new Node(name, dir) { LastWrite = name.Length == 0 ? 0 : entries[name].LastWrite };
+        var node = GetNode(name);
+        bool dir = node.Directory;
         n = node;
         if (!dir)
         {
@@ -701,7 +713,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             if (write)
             {
                 local.Add(name);
-                node.Writers.Add((FileStream)d);
+                node.Writers.Add((FileStream)d, false);
             }
         }
         return GetFileInfo(n, d, out info);
@@ -774,7 +786,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         ChildNames(Parent(name)).Add(name);
         listings.Remove(Parent(name));
         int status = Open(raw, opts, access, out n, out d, out info, out normal);
-        if (!dir && status == 0) { ((Node)n).Dirty = true; Staged(); }
+        if (!dir && status == 0) { ((Node)n).Changed((FileStream)d); Staged(); }
         return status;
     }
     public override int GetFileInfo(object n, object d, out Info info)
@@ -814,10 +826,15 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     {
         if (readOnly) return STATUS_ACCESS_DENIED;
         if (!node.Linked) return STATUS_IO_DEVICE_ERROR;
-        if (node.Dirty && offset >= (ulong)node.FlushedLength) return 0;
-        int status = Preserve(node.Name, node);
-        if (status == 0) node.FlushedLength = 0;
-        return status;
+        if (!node.Dirty || offset < (ulong)node.FlushedLength)
+        {
+            int status = Preserve(node.Name, node);
+            if (status != 0) return status;
+            node.FlushedLength = 0;
+        }
+        // Only Changed can make the next Cleanup eligible to seal these bytes.
+        node.Save = SaveState.Unconfirmed;
+        return 0;
     }
 
     int Preserve(string name, Node node)
@@ -841,6 +858,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                 ForgetSmall(name);
                 node.Preview = null;
             }
+            else receipts.BeginEdit(name);
             Accepted(name, Request.Backup);
             return 0;
         }
@@ -908,7 +926,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         int status = BeforeEdit((Node)n);
         if (status != 0) return status;
         file.SetLength(0);
-        ((Node)n).Changed();
+        ((Node)n).Changed(file);
         return GetFileInfo(n, d, out info);
     }
     public override int Read(object n, object d, IntPtr buf, ulong offset, uint len, out uint bytes)
@@ -946,7 +964,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         byte[] b = new byte[len];
         Marshal.Copy(buf, b, 0, b.Length);
         RandomAccess.Write(f.SafeFileHandle, b, checked((long)offset));
-        ((Node)n).Changed();
+        ((Node)n).Changed(f);
         bytes = len;
         return GetFileInfo(n, d, out info);
     }
@@ -959,7 +977,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             int status = BeforeEdit((Node)n, size);
             if (status != 0) return status;
             f.SetLength(checked((long)size));
-            ((Node)n).Changed();
+            ((Node)n).Changed(f);
         }
         return GetFileInfo(n, d, out info);
     }
@@ -979,7 +997,8 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             return STATUS_OBJECT_NAME_NOT_FOUND;
         // A rename-only handle is not in Writers. A writer may move its own
         // edit, but must never seal bytes still being written by another handle.
-        if (node.Writers.Count > (node.Writers.Contains(f) ? 1 : 0)) return STATUS_SHARING_VIOLATION;
+        if (node.Writers.Count > (node.Writers.ContainsKey(f) ? 1 : 0)) return STATUS_SHARING_VIOLATION;
+        if (node.Save == SaveState.Unconfirmed) return STATUS_IO_DEVICE_ERROR;
         var dest = Resolve(to);
         if (Offline || string.IsNullOrEmpty(dest) || node.Directory || !node.Linked ||
             !File.Exists(Disk(node.Name)) || !string.Equals(Parent(dest), Parent(node.Name), StringComparison.OrdinalIgnoreCase))
@@ -1002,10 +1021,14 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             if (!replace || !File.Exists(target)) return STATUS_IO_DEVICE_ERROR;
             int status = Preserve(dest, null);
             if (status != 0) return status;
+            // A restored destination may never have been opened in this session.
+            GetNode(dest).Save = SaveState.Unconfirmed;
         }
         // A server-only destination gets a new PC overlay. If no content was
         // read, Seal below retains a null baseline and comparison stays blocked.
-        File.Move(Disk(node.Name), target, staged);
+        try { File.Move(Disk(node.Name), target, staged); }
+        catch (UnauthorizedAccessException) { return STATUS_ACCESS_DENIED; }
+        catch (IOException e) when ((e.HResult & 0xffff) == 32) { return STATUS_SHARING_VIOLATION; }
         // Moving a PC overlay reveals the server original at the old name.
         // Re-list just this parent on its next lookup, never during the move.
         if (!localOnly.Remove(node.Name))
@@ -1033,10 +1056,17 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         node.Name = dest;
         entries[dest] = new Entry(dest, false, f.Length, node.LastWrite);
         listings.Remove(Parent(dest));
-        receipts.Seal(dest, f, original.GetValueOrDefault(dest));
         Staged();
-        node.Dirty = false;
+        Seal(node, f);
         return 0;
+    }
+    void Seal(Node node, FileStream file)
+    {
+        // A failed commit must not be retried by a no-op open or a rename.
+        node.Save = SaveState.Unconfirmed;
+        receipts.Seal(node.Name, file, original.GetValueOrDefault(node.Name));
+        if (node.Writers.ContainsKey(file)) node.Writers[file] = false;
+        node.Save = SaveState.Clean;
     }
     public override int CanDelete(object n, object d, string name) => STATUS_ACCESS_DENIED;
     void ReleasePreview(Node node)
@@ -1053,18 +1083,18 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         var node = (Node)n;
         if (d is not FileStream f || !node.Writers.Remove(f)) return;
         ReleasePreview(node);
-        if (node.Writers.Count == 0 && node.Linked && node.Dirty)
-        {
-            receipts.Seal(node.Name, f, original.GetValueOrDefault(node.Name));
-            node.Dirty = false;
-        }
+        if (node.Writers.Count == 0 && node.Linked && node.Dirty) Seal(node, f);
     }
     public override void Close(object n, object d)
     {
         if (d is not FileStream file) return;
         // A rejected overwrite can close without Cleanup. Never seal a failed open.
         var node = (Node)n;
-        if (node.Writers.Remove(file)) ReleasePreview(node);
+        if (node.Writers.Remove(file, out bool changed))
+        {
+            if (node.Dirty && (changed || node.Writers.Count == 0)) node.Save = SaveState.Unconfirmed;
+            ReleasePreview(node);
+        }
         string path = file.Name;
         file.Dispose();
         if (allocations.TryGetValue(path, out var allocation) &&

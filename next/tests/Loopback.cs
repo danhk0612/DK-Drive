@@ -605,7 +605,14 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
             string path = Path.Combine(root.FullName, $"copy.{Guid.NewGuid():N}.{extension}");
             byte[] original = "first"u8.ToArray();
             Assert.Null(SftpPublishTrial.HoldRecord(path, original));
-            File.WriteAllBytes(path, original);
+            using (var created = SftpPublishTrial.WriteAndHold(path, original))
+            {
+                Assert.NotNull(created);
+                Assert.Equal(original, File.ReadAllBytes(path));
+                Assert.Throws<IOException>(() => File.WriteAllText(path, "changed"));
+                Assert.Throws<IOException>(() => File.Move(path, path + ".moved"));
+            }
+            Assert.Throws<IOException>(() => SftpPublishTrial.WriteAndHold(path, [2]));
             using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
                 Assert.Null(SftpPublishTrial.HoldRecord(path, original));
             using (var held = SftpPublishTrial.HoldRecord(path, original))
@@ -637,23 +644,35 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
             File.WriteAllText(copy, "pending");
             var id = Guid.NewGuid();
             var access = new { Owner = 0, Group = 0, Mode = 511 };
-            var intent = new
-            {
-                Target = "/file", Id = id, Original = newFile ? Array.Empty<byte>() : SHA256.HashData("original"u8),
-                Edited = SHA256.HashData(File.ReadAllBytes(copy)), OriginalAccess = newFile ? null : access
-            };
+            var digest = SHA256.HashData(File.ReadAllBytes(copy));
             string journal = $"{copy}.{id:N}.json";
-            if (!legacy)
-                File.WriteAllText(Path.ChangeExtension(journal, "intent"), System.Text.Json.JsonSerializer.Serialize(new
-                {
-                    intent.Target, intent.Id, intent.Original, intent.Edited, intent.OriginalAccess, Stage = "intent"
-                }));
-            File.WriteAllText(journal, System.Text.Json.JsonSerializer.Serialize(new
+            void WriteJournal(string name)
             {
-                intent.Target, intent.Id, intent.Original, intent.Edited, intent.OriginalAccess,
-                NewFileAccess = newFile ? access : null, Stage = legacy ? null : "prepared"
-            }));
+                var intent = new
+                {
+                    Target = "/" + name, Id = id, Original = newFile ? Array.Empty<byte>() : SHA256.HashData("original"u8),
+                    Edited = digest, OriginalAccess = newFile ? null : access
+                };
+                if (!legacy)
+                    File.WriteAllText(Path.ChangeExtension(journal, "intent"), System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        intent.Target, intent.Id, intent.Original, intent.Edited, intent.OriginalAccess, Stage = "intent"
+                    }));
+                File.WriteAllText(journal, System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    intent.Target, intent.Id, intent.Original, intent.Edited, intent.OriginalAccess,
+                    NewFileAccess = newFile ? access : null, Stage = legacy ? null : "prepared"
+                }));
+            }
+            // Matching records cannot authorize an ambiguous Windows name.
+            foreach (string name in new[] { "AUX.txt", "space ", "end.", new string('한', 86) })
+            {
+                WriteJournal(name);
+                Assert.Equal(SftpPublishTrial.Review.Unverified,
+                    SftpPublishTrial.Recheck(disconnected, "/", name, journal, true));
+            }
             // Reaching the disconnected client proves that a local match alone cannot certify success.
+            WriteJournal("file");
             Assert.Throws<Renci.SshNet.Common.SshConnectionException>(() =>
                 SftpPublishTrial.Recheck(disconnected, "/", "file", journal));
             Assert.Equal("pending", File.ReadAllText(copy));
@@ -870,6 +889,15 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
             Assert.ThrowsAny<IOException>(() => SftpCreate.RelativePath(p, name));
         Assert.ThrowsAny<IOException>(() => SftpCreate.RelativePath(p with { Protocol = "WebDAV" }, "name"));
         Assert.ThrowsAny<IOException>(() => SftpCreate.RelativePath(p with { Folder = "../other" }, "name"));
+        Assert.ThrowsAny<IOException>(() => SftpCreate.RelativePath(p with { Folder = "/bad\ud800" }, "name"));
+        using var disconnected = new Renci.SshNet.SftpClient("127.0.0.1", 1, "test", "unused");
+        foreach (string name in new[] { "AUX.txt", "space ", "end.", "\ud800", new string('한', 86), "a/b", @"a\b" })
+            Assert.Throws<ArgumentException>(() => new SftpPublishTrial(disconnected, "/", name, true));
+        Assert.Throws<ArgumentException>(() => new SftpPublishTrial(disconnected, "/bad\udc00", "file", true));
+        string limit = new string('한', 83) + "😀ab";
+        Assert.Equal("하위/" + limit, SftpCreate.RelativePath(p with { Folder = "/😀/" }, @"하위\" + limit));
+        Assert.Throws<Renci.SshNet.Common.SshConnectionException>(() =>
+            new SftpPublishTrial(disconnected, "/😀/", limit, true));
         Assert.ThrowsAny<OperationCanceledException>(() => SftpCreate.Create(MountPlan.Default, p, "", "name", true, new(true)));
     }
 
@@ -951,11 +979,23 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
             Assert.Equal(SftpPublishTrial.Review.Unverified,
                 SftpPublishTrial.Recheck(client, "/", "문서.js", newJournal, true));
             Assert.Equal("initial", File.ReadAllText(file));
-            var blocked = new SftpPublishTrial(client, "/", "blocked.js", true);
+            using var verify = new Renci.SshNet.SftpClient("127.0.0.1", port, "test", secret);
+            verify.HostKeyReceived += (_, e) => e.CanTrust = CryptographicOperations.FixedTimeEquals(e.HostKey, key);
+            var initialFiles = Directory.GetFiles(files.FullName).Order().ToArray();
+            foreach (var check in new[] { null, client, verify })
+            {
+                var noCheck = new SftpPublishTrial(client, "/", "skip.js", true) { VerificationClient = check };
+                Assert.False(noCheck.Publish(local));
+                Assert.Null(noCheck.Journal);
+                Assert.Equal(initialFiles, Directory.GetFiles(files.FullName).Order().ToArray());
+            }
+            verify.Connect();
+            var blocked = new SftpPublishTrial(client, "/", "blocked.js", true) { VerificationClient = verify };
             var intentPath = local + "." + Path.GetFileNameWithoutExtension(blocked.Upload)[".dk-".Length..] + ".intent";
             File.WriteAllText(intentPath, "existing");
             var before = Directory.GetFiles(files.FullName);
             Assert.Throws<IOException>(() => blocked.Publish(local));
+            Assert.Null(blocked.Journal);
             Assert.Equal("existing", File.ReadAllText(intentPath));
             Assert.Equal(before, Directory.GetFiles(files.FullName));
             File.WriteAllBytes(existingIntent, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
@@ -967,7 +1007,7 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
                 SftpPublishTrial.Recheck(client, "/", "문서.js", newJournal, true));
             foreach (var suffix in new[] { ".a", ".b", ".upload", ".original" })
             {
-                var occupied = new SftpPublishTrial(client, "/", "occupied.js", true);
+                var occupied = new SftpPublishTrial(client, "/", "occupied.js", true) { VerificationClient = verify };
                 string name = Path.GetFileNameWithoutExtension(occupied.Upload) + suffix;
                 string path = Path.Combine(files.FullName, name);
                 File.WriteAllText(path, "existing");
@@ -977,7 +1017,7 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
                 Assert.Equal(prior, Directory.GetFiles(files.FullName).Order().ToArray());
                 Assert.Equal("pending", File.ReadAllText(local));
             }
-            var create = new SftpPublishTrial(client, "/", "new.js", true);
+            var create = new SftpPublishTrial(client, "/", "new.js", true) { VerificationClient = verify };
             bool allowed = create.Publish(local);
             output.WriteLine($"Loopback rename refused existing target: {allowed}");
             Assert.False(allowed);
