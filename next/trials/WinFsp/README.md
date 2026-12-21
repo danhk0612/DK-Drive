@@ -1,6 +1,20 @@
 # WinFsp 하위 폴더와 복구 시험
 
-일반 앱 빌드에 포함되지 않는 Windows 전용 통합 시험이다. .NET 10 SDK, 설치된 WinFsp의 winfsp-msil.dll, DK_TEST_RCLONE에 지정한 검증된 rclone 실행 파일을 사용한다. 저장소 루트에서 다음 명령으로 실행한다.
+일반 앱 빌드에 포함되지 않는 Windows 전용 통합 시험이다. .NET 10 SDK와 설치된 WinFsp의 winfsp-msil.dll을 사용한다.
+
+### 드라이브를 연결하지 않는 검사
+
+저장소 루트에서 아래 명령을 실행한다. 임시 PC 폴더의 파일 콜백과 로컬 루프백 응답 중단을 검사한다. rclone 및 실제 드라이브 문자를 사용하지 않는다. 사용자 NAS에 연결하지 않는다.
+
+```powershell
+dotnet run --project next/trials/WinFsp/Trial.csproj -c Release -- --no-mount
+```
+
+다른 핸들이 원본 또는 대상을 쓰는 동안 이름 변경을 보류하고, 거부 시 파일과 저장 기록·이력이 유지되는지 확인한다. 핸들을 닫은 뒤의 재시도, 원본 이름의 대소문자 차이, 이동 후 잘못된 이전 이름 재사용, 교체 후 두 버전도 대조한다. 실제 Windows 파일 교체 동작은 별도 검증 대상이다.
+
+### 드라이브를 연결하는 통합 시험
+
+아래 명령은 위 검사에 이어 임시 서버와 시험 드라이브를 만든다. DK_TEST_RCLONE에 검증된 rclone 실행 파일을 지정하고 격리된 시험 환경에서만 실행한다.
 
 ```powershell
 dotnet run --project next/trials/WinFsp/Trial.csproj -c Release

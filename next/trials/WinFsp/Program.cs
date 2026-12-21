@@ -824,6 +824,78 @@ static void CheckInterruptedReuse(string mode)
     finally { temp.Delete(true); }
 }
 foreach (var mode in new[] { "create", "preview", "rename" }) CheckInterruptedReuse(mode);
+static void CheckRenameGuards()
+{
+    var temp = Directory.CreateTempSubdirectory("dk-rename-");
+    try
+    {
+        var profile = new Profile { Drive = "U:", Host = "test.invalid", User = "test" };
+        var plan = new MountPlan("", temp.FullName, "");
+        var state = plan.CachePath(profile);
+        var stage = Directory.CreateDirectory(Path.Combine(state, "stage")).FullName;
+        var history = Directory.CreateDirectory(Path.Combine(state, "history"));
+        var receipts = new Receipts(state, profile.Id);
+        var fs = new TrialDrive(stage, "", history.FullName, receipts, _ => [],
+            (_, _) => throw new IOException(), _ => throw new IOException(), () => { }, 60000, 65536);
+        const string src = @"\draft.tmp", dst = @"\report.txt", wrong = @"\wrong.txt";
+        const int sharing = unchecked((int)0xc0000043);
+        void Finish(object node, object file, string path)
+        {
+            try { fs.Cleanup(node, file, path, 0); }
+            finally { fs.Close(node, file); }
+        }
+        byte Read(string name)
+        {
+            using var file = File.Open(stage + name, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            Check(file.Length == 1, "unexpected file length");
+            return (byte)file.ReadByte();
+        }
+        Check(fs.Create(dst, 0, 3, 0, null, 0, out var target, out var saved, out _, out _) == 0, "create target");
+        ((FileStream)saved).WriteByte(11);
+        Finish(target, saved, dst);
+        string record = receipts.Record("report.txt");
+        byte[] before = File.ReadAllBytes(record);
+
+        Check(fs.Create(src, 0, 3, 0, null, 0, out var source, out var writer, out _, out _) == 0, "create draft");
+        object move = null, handle = null;
+        try
+        {
+            ((FileStream)writer).WriteByte(22);
+            Check(fs.Open(src, 0x200020, 0x110080, out move, out handle, out _, out _) == 0, "open rename handle");
+            Check(fs.Rename(move, handle, src, dst, true) == sharing, "rename accepted another handle's unfinished write");
+            Check(fs.Rename(move, handle, src, wrong, false) == sharing, "unfinished write moved to unused name");
+            Check(fs.Open(src, 0, 3, out var second, out var other, out _, out _) == 0, "second writer");
+            try { Check(fs.Rename(source, writer, src, dst, true) == sharing, "second writer ignored"); }
+            finally { Finish(second, other, src); }
+            Check(Read(src) == 22 && Read(dst) == 11 && !File.Exists(stage + wrong) &&
+                before.SequenceEqual(File.ReadAllBytes(record)) && !history.EnumerateFiles("*", SearchOption.AllDirectories).Any() &&
+                !File.Exists(receipts.Record("draft.tmp")), "denied move changed data, history or receipt");
+            Finish(source, writer, src);
+            writer = null;
+
+            Check(fs.Open(dst, 0, 3, out var busy, out var busyFile, out _, out _) == 0, "target writer");
+            try { Check(fs.Rename(move, handle, src, dst, true) == sharing, "target writer ignored"); }
+            finally { Finish(busy, busyFile, dst); }
+            Check(fs.Rename(move, handle, @"\DRAFT.TMP", dst, true) == 0, "retry after writers close");
+            Check(fs.Rename(move, handle, src, wrong, false) < 0 && !File.Exists(stage + wrong),
+                "stale source name moved the current file");
+        }
+        finally
+        {
+            if (writer != null) Finish(source, writer, src);
+            if (handle != null) fs.Close(move, handle);
+        }
+        var item = PendingCache.ForReview(plan.WriteRoot(profile), state).Single();
+        var prior = history.EnumerateFiles("*", SearchOption.AllDirectories).Single();
+        Check(item.Complete && item.Receipt != null && item.PathOnDisk == stage + dst &&
+            !File.Exists(stage + src) && Read(dst) == 22 && File.ReadAllBytes(prior.FullName).SequenceEqual(new byte[] { 11 }),
+            "retry lost the current edit or the previous version");
+        Console.WriteLine("PASS rename waits for other writers, rejects stale names and preserves both versions");
+    }
+    finally { temp.Delete(true); }
+}
+CheckRenameGuards();
+if (args is ["--no-mount"]) return;
 var exe = Environment.GetEnvironmentVariable("DK_TEST_RCLONE");
 if (!File.Exists(exe)) throw new IOException("Set DK_TEST_RCLONE to a local verified rclone binary");
 foreach (var mode in new[] { "quota", "edge", "large", "normal", "saved", "gap", "partial" })

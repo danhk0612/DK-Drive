@@ -974,7 +974,12 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     public override int Rename(object n, object d, string from, string to, bool replace)
     {
         var node = (Node)n;
-        if (readOnly || d is byte[] or AttributesOnly) return STATUS_ACCESS_DENIED;
+        if (readOnly || d is not FileStream f) return STATUS_ACCESS_DENIED;
+        if (!string.Equals(from, @"\" + node.Name, StringComparison.OrdinalIgnoreCase))
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        // A rename-only handle is not in Writers. A writer may move its own
+        // edit, but must never seal bytes still being written by another handle.
+        if (node.Writers.Count > (node.Writers.Contains(f) ? 1 : 0)) return STATUS_SHARING_VIOLATION;
         var dest = Resolve(to);
         if (Offline || string.IsNullOrEmpty(dest) || node.Directory || !node.Linked ||
             !File.Exists(Disk(node.Name)) || !string.Equals(Parent(dest), Parent(node.Name), StringComparison.OrdinalIgnoreCase))
@@ -986,7 +991,6 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             if (old.Directory || StringComparer.OrdinalIgnoreCase.Equals(node.Name, dest))
                 return STATUS_ACCESS_DENIED;
         }
-        var f = (FileStream)d;
         f.Flush(true);
         string target = Disk(dest);
         // Only a known PC edit may be replaced. Never recreate a missing

@@ -713,6 +713,9 @@ sealed class PcDrive : IDisposable
             lock (gate)
             {
                 if (stopping || quitPending) return STATUS_DEVICE_NOT_READY;
+                // Open releases gate while fetching the writer's initial bytes.
+                // Do not replace its path before it joins the node's Writers.
+                if (preparing.Contains(from) || preparing.Contains(to)) return STATUS_SHARING_VIOLATION;
                 int status = base.Rename(n, d, from, to, replace);
                 if (status == 0)
                 {
