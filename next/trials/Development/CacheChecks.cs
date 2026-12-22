@@ -23,24 +23,111 @@ static class CacheChecks
             DuringCleanup(mode);
     }
 
-    internal static void Bulk()
+    internal static void Batches()
     {
-        BulkRound(16, 16);
-        for (int i = 0; i < 3; i++) BulkRound(512, 512);
+        foreach (string mode in new[] { "refresh", "stop", "detach" }) Batch(mode);
     }
 
-    static void BulkRound(int folders, int replacements)
+    static void Batch(string mode)
+    {
+        using var store = new Store(1);
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var limit = TimeSpan.FromSeconds(10);
+        const int count = 257;
+        bool removed = false;
+        int batches = 0;
+        var fs = new PcDrive.EditVolume(store.Area("stage"), store.Area("history"), null,
+            _ => removed ? [] : Enumerable.Range(1, count).Select(i => new Entry($"f{i}", false, 1)).ToArray(),
+            (_, _, _) =>
+            {
+                string path = store.PathOf(++store.Fetches);
+                File.WriteAllBytes(path, [42]);
+                return new Downloaded(path, Convert.ToHexString(SHA256.HashData(new byte[] { 42 })));
+            }, new Profile { DirTime = 600 })
+        {
+            CacheLimit = count * 4096L, ReportChanges = _ => { },
+            BeforeRetiredHash = () =>
+            {
+                if (++batches != 1) return;
+                entered.Set();
+                if (!release.Wait(limit)) throw new TimeoutException("batch not released");
+            }
+        };
+        fs.LoadRoot();
+        for (int i = 1; i <= count; i++)
+        {
+            Check(fs.Open($@"\f{i}", 0, 1, out var n, out var d, out _, out _) == 0, "batch open");
+            fs.Close(n, d);
+        }
+        void Lookup()
+        {
+            byte[] sd = null;
+            Check(fs.GetSecurityByName(@"\f1", out _, ref sd) < 0, "stale batch listing");
+        }
+        string changed = store.PathOf(1), reused = store.PathOf(2), locked = store.PathOf(3);
+        void ReplaceFiles()
+        {
+            var stamp = File.GetLastWriteTimeUtc(changed);
+            File.WriteAllBytes(changed, [99]);
+            File.SetLastWriteTimeUtc(changed, stamp);
+            File.Move(reused, reused + ".old");
+            File.WriteAllBytes(reused, [42]);
+            File.Delete(store.PathOf(4));
+        }
+        if (mode == "detach") ReplaceFiles();
+        else
+        {
+            using var held = File.OpenRead(locked);
+            removed = true;
+            fs.RefreshListing();
+            var task = Task.Run(Lookup);
+            try
+            {
+                Check(entered.Wait(limit), "batch not started");
+                Task.Run(Lookup).WaitAsync(limit).GetAwaiter().GetResult();
+                try { fs.ReserveQuit(); throw new InvalidOperationException("quit during batch"); }
+                catch (IOException e) when (e.Message == PcDrive.PendingOperation) { }
+                ReplaceFiles();
+                if (mode == "stop") Check(fs.BeginStop(), "batch stop");
+                else fs.RefreshListing();
+            }
+            finally
+            {
+                release.Set();
+                task.WaitAsync(limit).GetAwaiter().GetResult();
+            }
+            Check(File.Exists(locked) && held.ReadByte() == 42, "locked batch file");
+            Check(mode == "stop" ? batches == 1 : batches >= 2, "batch continuation");
+        }
+        fs.ReleaseReads();
+        Check(Directory.GetFiles(store.Area("reads")).Length == 3 &&
+            File.ReadAllBytes(changed).Single() == 99 && File.ReadAllBytes(reused).Single() == 42 &&
+            File.ReadAllBytes(reused + ".old").Single() == 42, "batch ownership");
+        Console.WriteLine($"PASS batch {mode}");
+    }
+
+    internal static void Bulk(bool mixed)
+    {
+        BulkRound(16, 16, mixed);
+        for (int i = 0; i < 3; i++) BulkRound(512, 512, mixed);
+    }
+
+    static void BulkRound(int folders, int replacements, bool mixed)
     {
         using var store = new Store(1);
         string reads = store.Area("reads");
         int count = 0, files = folders * 8;
+        int large = mixed ? folders / 4 : 1;
         bool removed = false;
         Entry[] List(string dir)
         {
             if (removed) return [];
             if (dir == "") return Enumerable.Range(0, folders + 1).Select(i => new Entry($"d{i}", true, 0)).ToArray();
             int entries = dir == $"d{folders}" ? replacements : 8;
-            return Enumerable.Range(0, entries).Select(i => new Entry($"f{i}", false, dir == "d0" && i == 0 ? Size : 1)).ToArray();
+            bool hasLarge = dir == "d0" || (mixed && dir != $"d{folders}" && int.Parse(dir.AsSpan(1)) % 4 == 0);
+            return Enumerable.Range(0, entries).Select(i => new Entry($"f{i}", false,
+                hasLarge && i == 0 ? Size : mixed && i % 8 == 7 ? 4096 : 1)).ToArray();
         }
         var fs = new PcDrive.EditVolume(store.Area("stage"), store.Area("history"), null, List,
             (name, length, _) =>
@@ -50,7 +137,7 @@ static class CacheChecks
                 bytes[0] = name.StartsWith($"d{folders}\\") ? (byte)91 : (byte)42;
                 File.WriteAllBytes(path, bytes);
                 return new Downloaded(path, Convert.ToHexString(SHA256.HashData(bytes)));
-            }, new Profile { DirTime = 600 }) { CacheLimit = (files - 1) * 4096L + Slot, ReportChanges = _ => { } };
+            }, new Profile { DirTime = 600 }) { CacheLimit = (files - large) * 4096L + large * Slot, ReportChanges = _ => { } };
         void Read(int folder, int item, byte expected)
         {
             Check(fs.Open($@"\d{folder}\f{item}", 0, 1, out var n, out var d, out _, out _) == 0, "bulk open");
@@ -73,7 +160,11 @@ static class CacheChecks
             for (int i = 0; i < replacements; i++) Read(folders, i, 91);
             pressure = timer.Elapsed.TotalMilliseconds;
             pressureBytes = GC.GetAllocatedBytesForCurrentThread() - allocated;
-            Check(count == files + replacements && Directory.GetFiles(reads).Length == files, "bulk quota");
+            int remaining = Directory.GetFiles(reads).Length;
+            Check(count == files + replacements && remaining >= files && remaining < files + replacements, "bulk quota");
+            if (!mixed) Check(remaining == files, "bulk single-slot quota");
+            long charged = Directory.EnumerateFiles(reads).Sum(p => new FileInfo(p).Length == Size ? Slot : 4096L);
+            Check(charged <= fs.CacheLimit && charged > fs.CacheLimit - Slot, "bulk byte quota");
             Read(folders, 0, 91);
             Check(count == files + replacements, "fresh cache evicted");
             removed = true;
@@ -90,7 +181,7 @@ static class CacheChecks
         Check(!Directory.EnumerateFiles(reads).Any(), "bulk cache not retired");
         long after = GC.GetTotalMemory(true);
         GC.KeepAlive(fs);
-        Console.WriteLine($"PASS bulk {files} replacements={replacements} allocated={pressureBytes} " +
+        Console.WriteLine($"PASS bulk {files} large={large} replacements={replacements} allocated={pressureBytes} " +
             $"pressureMs={pressure:F2} expireMs={expire:F2} managedBefore={before} managedAfter={after}");
     }
 

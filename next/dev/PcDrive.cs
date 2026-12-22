@@ -689,8 +689,9 @@ sealed class PcDrive : IDisposable
             cleaning = true;
             try
             {
-                while (retired.TryDequeue(out var path)) Retire(path, outsideGate: true);
-                if (size >= 0) ReclaimForDownload(size, copies);
+                while (!stopping && retired.Count >= MinBatch) RetireBatch(retired, RunCleanup);
+                while (!stopping && retired.TryDequeue(out var path)) Retire(path, outsideGate: true);
+                if (!stopping && size >= 0) ReclaimForDownload(size, copies);
                 TrimReadTables();
                 if (retired.Capacity >= 4096 && retired.Count <= retired.Capacity / 4) retired.TrimExcess();
             }
@@ -701,11 +702,26 @@ sealed class PcDrive : IDisposable
             }
         }
 
+        void RunCleanup(Action work)
+        {
+            opening++;
+            Monitor.Exit(gate);
+            try
+            {
+                BeforeRetiredHash?.Invoke();
+                work();
+            }
+            finally
+            {
+                Monitor.Enter(gate);
+                opening--;
+            }
+        }
+
         internal override void ReleaseReads()
         {
             // The dispatcher has stopped. No volume gate is held here.
-            while (retired.TryDequeue(out var path)) Retire(path);
-            base.ReleaseReads();
+            base.ReleaseReads(retired);
         }
 
         protected override bool VerifyRead(FileStream input, string expected) =>

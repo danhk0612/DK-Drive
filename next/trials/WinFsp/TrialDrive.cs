@@ -195,34 +195,82 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             && (id.Low != 0 || id.High != 0) ? id : null;
     }
 
-    // Only delete through the verified handle, never through a path that
-    // could have been reused. Even before the first cleanup the bytes may change.
+    enum Removal { Retry, Keep, Removed }
+
     bool RemoveRead(string path, Allocation copy, bool outsideGate = false)
     {
         bool retry = copy.RetryDelete;
         copy.RetryDelete = false; // Hide an in-flight retry from competing quota checks.
+        var result = RemoveFile(path, copy.ReadId, copy.ReadHash, retry, outsideGate);
+        copy.RetryDelete = result == Removal.Retry;
+        return result == Removal.Removed;
+    }
+
+    // Only delete through the verified handle, never through a path that
+    // could have been reused. Even before the first cleanup the bytes may change.
+    Removal RemoveFile(string path, FileId? id, string hash, bool retry, bool outsideGate)
+    {
         try
         {
             RecoveryItem.CheckWorkPath(Parent(stage), path);
             using var file = new FileInfo(path).Create(FileMode.Open,
                 FileSystemRights.Read | FileSystemRights.Delete, retry ? FileShare.None : FileShare.Read,
                 1, FileOptions.SequentialScan, null);
-            if (copy.ReadId == null || Identity(file.SafeFileHandle) != copy.ReadId ||
-                !(outsideGate ? VerifyRetired(file, copy.ReadHash) : MatchesRead(file, copy.ReadHash)))
-            {
-                // Keep charging the unowned file, but never try to delete it again.
-                copy.RetryDelete = false;
-                return false;
-            }
+            if (id == null || Identity(file.SafeFileHandle) != id ||
+                !(outsideGate ? VerifyRetired(file, hash) : MatchesRead(file, hash))) return Removal.Keep;
             const int FileDispositionInfo = 4;
             int delete = 1;
             if (SetFileInformationByHandle(file.SafeFileHandle, FileDispositionInfo, ref delete, sizeof(int)))
-                return true;
+                return Removal.Removed;
         }
-        catch (FileNotFoundException) { return true; }
+        catch (FileNotFoundException) { return Removal.Removed; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        copy.RetryDelete = true;
-        return false;
+        return Removal.Retry;
+    }
+
+    protected const int MinBatch = 32;
+    const int MaxBatch = 128;
+
+    // Only detached reads are eligible. Workers never touch volume tables.
+    protected void RetireBatch(Queue<string> pending, Action<Action> run)
+    {
+        int count = Math.Min(MaxBatch, pending.Count);
+        var jobs = new (string Path, Allocation Copy, FileId? Id, string Hash, bool Retry)[count];
+        var results = new Removal[count];
+        int usedJobs = 0;
+        for (int i = 0; i < count; i++)
+        {
+            string path = pending.Dequeue();
+            if (!allocations.TryGetValue(path, out var copy) || copy.ReadHash == null)
+            {
+                if (CacheLimit == long.MaxValue) Retire(path);
+                continue;
+            }
+            jobs[usedJobs++] = (path, copy, copy.ReadId, copy.ReadHash, copy.RetryDelete);
+            copy.RetryDelete = false;
+        }
+        if (usedJobs == 0) return;
+        try
+        {
+            run(() => Parallel.For(0, usedJobs, new ParallelOptions { MaxDegreeOfParallelism = 4 }, i =>
+            {
+                var job = jobs[i];
+                results[i] = RemoveFile(job.Path, job.Id, job.Hash, job.Retry, false);
+            }));
+        }
+        finally
+        {
+            // A reader may have closed while the gate was released.
+            for (int i = 0; i < usedJobs; i++)
+            {
+                var (path, copy, _, _, _) = jobs[i];
+                if (allocations.GetValueOrDefault(path) != copy) continue;
+                copy.RetryDelete = results[i] == Removal.Retry;
+                if (results[i] != Removal.Removed) continue;
+                copy.Deleted = true;
+                if (copy.Handles == 0) ForgetCopy(path);
+            }
+        }
     }
 
     void RetryRetiredReads(long budget = -1)
@@ -394,11 +442,24 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         if (Offline) throw new IOException("SFTP 폴더를 읽지 못했습니다.");
     }
     // Called only after the dispatcher stops. Staged edits and history stay intact.
-    internal virtual void ReleaseReads()
+    internal virtual void ReleaseReads() => ReleaseReads(null);
+
+    protected void ReleaseReads(Queue<string> pending)
     {
         RetryRetiredReads();
-        foreach (var file in reads.Values) Retire(file.Path);
+        foreach (var file in reads.Values)
+        {
+            if (pending == null) Retire(file.Path);
+            else
+            {
+                pending.Enqueue(file.Path);
+                if (pending.Count >= MaxBatch) RetireBatch(pending, static work => work());
+            }
+        }
         reads.Clear();
+        if (pending == null) return;
+        while (pending.Count >= MinBatch) RetireBatch(pending, static work => work());
+        while (pending.TryDequeue(out var path)) Retire(path);
     }
 
     string Disk(string name) => Receipts.Child(stage, name);
@@ -1111,7 +1172,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     }
 
     static bool MatchesRead(FileStream input, string expected) =>
-        Convert.ToHexString(RecoveryItem.BufferedHash(input)) == expected;
+        Convert.ToHexString(input.Length <= 4096 ? SHA256.HashData(input) : RecoveryItem.BufferedHash(input)) == expected;
 
     protected virtual bool VerifyRead(FileStream input, string expected) => MatchesRead(input, expected);
 

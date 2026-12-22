@@ -672,15 +672,25 @@ if (args is ["--verify-queue"])
     await QueuedReadChecks.Run();
     return;
 }
+if (args.Length != 0 && args[0] is "--verify-crash" or "--crash-worker")
+{
+    Environment.ExitCode = await CrashChecks.Run(args);
+    return;
+}
 if (args is ["--verify-space"])
 {
     foreach (var mode in new[] { "space-flush", "space-overwrite", "space-shrink", "space-rename", "space-offline" })
         CheckInterruptedSave(mode);
     return;
 }
-if (args is ["--bulk-cache"])
+if (args is ["--verify-batch"])
 {
-    CacheChecks.Bulk();
+    CacheChecks.Batches();
+    return;
+}
+if (args is ["--bulk-cache"] or ["--mixed-cache"])
+{
+    CacheChecks.Bulk(args[0] == "--mixed-cache");
     return;
 }
 if (args is ["--verify-cleanup"])
