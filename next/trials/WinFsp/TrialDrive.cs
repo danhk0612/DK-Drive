@@ -65,6 +65,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     internal int NodeCount => nodes.Count;
     readonly Dictionary<string, Downloaded> reads = new(StringComparer.OrdinalIgnoreCase);
     readonly string cacheRoot = Parent(stage);
+    readonly string readsRoot = Path.Combine(Parent(stage), "reads");
     // Retain immutable remote bytes for this listing generation only. Open
     // descriptors keep their own reference across a refresh or replacement.
     readonly Dictionary<string, byte[]> small = new(StringComparer.OrdinalIgnoreCase);
@@ -296,14 +297,44 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         temporary = checked(HistoryBytes(new DirectoryInfo(readsFolder)) +
             HistoryBytes(new DirectoryInfo(previewFolder)));
     }
-    void Track(string path, long size, string readHash = null)
+    FileStream Track(string path, long size, string readHash = null, bool openRead = false)
     {
-        if (CacheLimit == long.MaxValue) return;
+        if (CacheLimit == long.MaxValue) return null;
         long bytes = Charge(size);
         var copy = new Allocation(bytes);
-        if (readHash != null && Parent(path) == Path.Combine(Parent(stage), "reads"))
+        allocations.Add(path, copy);
+        temporary = checked(temporary + bytes);
+        if (readHash != null && Path.GetDirectoryName(path.AsSpan()).SequenceEqual(readsRoot))
         {
             copy.ReadHash = readHash;
+            if (openRead)
+            {
+                FileStream file = null;
+                try
+                {
+                    // Keep the identified handle through the first verification.
+                    file = new FileStream(path, FileMode.Open, FileAccess.Read,
+                        FileShare.Read | FileShare.Delete, 1, FileOptions.None);
+                    copy.ReadId = Identity(file.SafeFileHandle);
+                    return file;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    file?.Dispose();
+                    // A writer can deny the read. Capture identity for cleanup
+                    // with the original sharing mode, never for serving bytes.
+                    BindIdentity();
+                    Retire(path);
+                    if (e is UnauthorizedAccessException) throw new IOException("Read cache unavailable", e);
+                    throw;
+                }
+            }
+            BindIdentity();
+        }
+        return null;
+
+        void BindIdentity()
+        {
             try
             {
                 using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
@@ -311,8 +342,6 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
-        allocations.Add(path, copy);
-        temporary = checked(temporary + bytes);
     }
     void ForgetCopy(string path)
     {
@@ -323,21 +352,39 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     const long LargeRead = 1024 * 1024;
     // Only charged sizes that still have candidates are searchable. Identical
     // sizes share a FIFO. Held copies rejoin on the next download attempt.
-    sealed class Candidates<T>
+    internal sealed class Candidates<T>
     {
-        readonly SortedSet<long> sizes = new();
-        readonly Dictionary<long, Queue<T>> groups = new();
+        // Store a singleton inline. A second copy of the same size promotes
+        // it to a FIFO. Only non-exact requests need the sorted index.
+        struct Group
+        {
+            public T Single;
+            public Queue<T> Many;
+            public readonly int Count => Many?.Count ?? 1;
+        }
+        readonly Dictionary<long, Group> groups = new();
+        SortedSet<long> sizes;
         List<(T Item, long Bytes)> held;
         public int Count { get; private set; }
 
         public void Add(T item, long bytes)
         {
-            if (!groups.TryGetValue(bytes, out var queue))
+            ref var group = ref CollectionsMarshal.GetValueRefOrAddDefault(groups, bytes, out bool exists);
+            if (!exists)
             {
-                groups.Add(bytes, queue = new(1));
-                sizes.Add(bytes);
+                group.Single = item;
+                sizes?.Add(bytes);
             }
-            queue.Enqueue(item);
+            else
+            {
+                if (group.Many == null)
+                {
+                    group.Many = new(4);
+                    group.Many.Enqueue(group.Single);
+                    group.Single = default;
+                }
+                group.Many.Enqueue(item);
+            }
             Count++;
         }
 
@@ -352,8 +399,8 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
 
         long Select(long deficit)
         {
+            sizes ??= new(groups.Keys);
             if (sizes.Count == 1) return sizes.Min;
-            if (groups.ContainsKey(deficit)) return deficit;
             if (sizes.Min > deficit) return sizes.Min;
             if (sizes.Max < deficit) return sizes.Max;
             var smaller = sizes.GetViewBetween(0, deficit);
@@ -383,14 +430,20 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
 
         public T Take(long deficit)
         {
-            long bytes = Select(deficit);
-            var queue = groups[bytes];
-            var item = queue.Dequeue();
+            long bytes = deficit;
+            if (!groups.TryGetValue(bytes, out var group))
+            {
+                bytes = Select(deficit);
+                group = groups[bytes];
+            }
+            var queue = group.Many;
+            var item = queue == null ? group.Single : queue.Dequeue();
             Count--;
-            if (queue.Count == 0)
+            if (queue == null || queue.Count == 0)
             {
                 groups.Remove(bytes);
-                sizes.Remove(bytes);
+                sizes?.Remove(bytes);
+                if (groups.Capacity >= 4096 && groups.Count <= groups.Capacity / 4) groups.TrimExcess();
             }
             else if (queue.Capacity >= 4096 && queue.Count <= queue.Capacity / 4) queue.TrimExcess();
             return item;
@@ -1082,6 +1135,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                     long version = generationId;
                     bool retain = !write && size is >= 0 and <= 65536 && small.Count + reservedFiles < 1024 && retained + reservedBytes + size <= 4 * 1024 * 1024;
                     Downloaded copy;
+                    FileStream first = null;
                     try
                     {
                         if (retain && CanReadSmall)
@@ -1117,11 +1171,12 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                         bool Needed() => node.Linked && node.Name == name && ReadCurrent(version) &&
                             !Offline && !local.Contains(name) && !reads.ContainsKey(name) && !small.ContainsKey(name);
                         copy = ReadDisk(name, size, write ? 2 : 1, Needed);
-                        if (copy != null) Track(copy.Path, size, copy.Hash);
+                        if (copy != null) first = Track(copy.Path, size, copy.Hash, openRead: !write);
                         // The download owns a unique path until it joins reads.
                         // A refresh or a competing open may have won the race.
                         if (copy == null || !Needed())
                         {
+                            first?.Dispose();
                             if (copy != null) Retire(copy.Path);
                             return retryLength ? OpenFile(raw, access, out n, out d, out info, false) : STATUS_IO_DEVICE_ERROR;
                         }
@@ -1144,31 +1199,40 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                         if (ReadCurrent(version)) RequestRefresh();
                         return STATUS_IO_DEVICE_ERROR;
                     }
-                    reads[name] = cache = copy;
-                    RememberOrigin(name, copy.Hash);
-                    if (retain)
+                    try
                     {
-                        byte[] bytes = new byte[(int)size];
-                        try
+                        reads[name] = cache = copy;
+                        RememberOrigin(name, copy.Hash);
+                        if (retain)
                         {
-                            using var input = File.OpenRead(cache.Path);
-                            input.ReadExactly(bytes);
-                            if (input.Length != size ||
-                                Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)) != copy.Hash)
-                                throw new IOException("Read cache changed");
+                            byte[] bytes = new byte[(int)size];
+                            try
+                            {
+                                using var input = first ?? File.OpenRead(cache.Path);
+                                input.ReadExactly(bytes);
+                                if (input.Length != size || Convert.ToHexString(SHA256.HashData(bytes)) != copy.Hash)
+                                    throw new IOException("Read cache changed");
+                            }
+                            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                            {
+                                reads.Remove(name);
+                                Retire(cache.Path);
+                                RequestRefresh();
+                                return STATUS_IO_DEVICE_ERROR;
+                            }
+                            small.Add(name, bytes);
+                            retained += bytes.Length;
+                            d = bytes;
+                            return GetFileInfo(n, d, out info);
                         }
-                        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                        if (first != null)
                         {
-                            reads.Remove(name);
-                            Retire(cache.Path);
-                            RequestRefresh();
-                            return STATUS_IO_DEVICE_ERROR;
+                            d = OpenReadCache(name, cache.Path, node, allocations[cache.Path], out bool superseded, first);
+                            if (superseded && retryLength) return OpenFile(raw, access, out n, out d, out info, false);
+                            return d == null ? STATUS_IO_DEVICE_ERROR : GetFileInfo(n, d, out info);
                         }
-                        small.Add(name, bytes);
-                        retained += bytes.Length;
-                        d = bytes;
-                        return GetFileInfo(n, d, out info);
                     }
+                    finally { if (first != d) first?.Dispose(); }
                 }
                 if (write)
                 {
@@ -1262,19 +1326,20 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     }
     // Pin the exact file through verification and delivery. A refresh may
     // remove its name while the development dispatcher releases its lock.
-    FileStream OpenReadCache(string name, string path, Node node, Allocation copy, out bool superseded)
+    FileStream OpenReadCache(string name, string path, Node node, Allocation copy, out bool superseded,
+        FileStream first = null)
     {
         superseded = false;
         long version = generationId;
-        FileStream input = null;
+        FileStream input = first;
         bool accepted = false;
         copy.Handles++;
         try
         {
             RecoveryItem.CheckWorkPath(cacheRoot, path);
-            input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+            input ??= new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
                 1, FileOptions.None);
-            if (copy.ReadId == null || Identity(input.SafeFileHandle) != copy.ReadId ||
+            if (copy.ReadId == null || (first == null && Identity(input.SafeFileHandle) != copy.ReadId) ||
                 !VerifyRead(input, copy.ReadHash)) return null;
             input.Position = 0;
             superseded = !node.Linked || node.Name != name || !ReadCurrent(version) || Offline ||

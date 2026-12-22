@@ -723,6 +723,21 @@ if (args is ["--large-cache"])
     CacheChecks.Large();
     return;
 }
+if (args is ["--verify-first-read"])
+{
+    CacheChecks.FirstRead();
+    return;
+}
+if (args is ["--candidate-cost"])
+{
+    CacheChecks.CandidateCost();
+    return;
+}
+if (args is ["--profile-cache"])
+{
+    CacheChecks.ProfileCache();
+    return;
+}
 if (args is ["--bulk-cache"] or ["--mixed-cache"])
 {
     CacheChecks.Bulk(args[0] == "--mixed-cache");

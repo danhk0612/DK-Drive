@@ -399,6 +399,108 @@ static class CacheChecks
         Console.WriteLine($"PASS size={size} {timing} remaining={remaining}/{files.Length} expireMs={elapsed:F2} allocated={allocated}");
     }
 
+    internal static void FirstRead()
+    {
+        foreach (int length in new[] { 4096, Size })
+            foreach (string mode in new[] { "missing", "writer", "replaced" }) FirstReadRound(length, mode);
+    }
+
+    static void FirstReadRound(int length, string mode)
+    {
+        using var store = new Store(1);
+        var bytes = new byte[length];
+        string original = store.PathOf(1);
+        FileStream writer = null;
+        var fs = new PcDrive.EditVolume(store.Area("stage"), store.Area("history"), null,
+            _ => [new Entry("data", false, length)], (_, _, _) =>
+            {
+                var path = store.PathOf(++store.Fetches);
+                File.WriteAllBytes(path, bytes);
+                if (store.Fetches == 1)
+                {
+                    if (mode == "missing") File.Delete(path);
+                    else writer = File.Open(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                }
+                return new Downloaded(path, Convert.ToHexString(SHA256.HashData(bytes)));
+            }, new Profile { DirTime = 600 }) { CacheLimit = length == Size ? Slot : length, ReportChanges = _ => { } };
+        fs.LoadRoot();
+        int Read()
+        {
+            int status = fs.Open(@"\data", 0, 1, out var n, out var d, out _, out _);
+            if (status == 0) fs.Close(n, d);
+            return status;
+        }
+        try { Check(Read() < 0 && store.Fetches == 1, "unsafe first read"); }
+        finally { writer?.Dispose(); }
+        if (mode == "replaced")
+        {
+            File.Move(original, original + ".old");
+            File.WriteAllBytes(original, bytes);
+            Check(Read() == Full && store.Fetches == 1, "replaced copy uncharged");
+        }
+        else Check(Read() == 0 && store.Fetches == 2, "failed first read leaked capacity: " + mode);
+        fs.ReleaseReads();
+        if (mode == "replaced")
+            Check(File.ReadAllBytes(original).SequenceEqual(bytes) && File.Exists(original + ".old"), "replacement removed");
+        else Check(!Directory.EnumerateFiles(store.Area("reads")).Any(), "first read leftovers");
+        Console.WriteLine($"PASS first read {length} {mode}");
+    }
+
+    internal static void CandidateCost()
+    {
+        CandidateRound(256, 256);
+        for (int run = 0; run < 3; run++)
+        {
+            CandidateRound(16384, 2);
+            CandidateRound(16384, 16384);
+            CandidateRound(16384, 16384, true);
+        }
+    }
+
+    static void CandidateRound(int count, int sizes, bool miss = false)
+    {
+        // Same two-reference payload as a disk read. Exclude the records and
+        // their strings from the index measurements.
+        var items = Enumerable.Range(0, count).Select(i => new Downloaded(i.ToString(), "")).ToArray();
+        long ChargeAt(int i) => (1L + (i * 7919 % sizes)) * 4096;
+        long before = GC.GetTotalMemory(true);
+        long allocated = GC.GetAllocatedBytesForCurrentThread();
+        long start = Stopwatch.GetTimestamp();
+        var index = new TrialDrive.Candidates<KeyValuePair<string, Downloaded>>();
+        for (int i = 0; i < count; i++) index.Add(new(items[i].Path, items[i]), ChargeAt(i));
+        if (miss)
+        {
+            var first = index.Take(1);
+            Check(ReferenceEquals(first.Value, items[0]), "wrong smallest size");
+            index.Add(first, ChargeAt(0));
+        }
+        double build = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        long bytes = GC.GetAllocatedBytesForCurrentThread() - allocated;
+        long retained = GC.GetTotalMemory(true) - before;
+        start = Stopwatch.GetTimestamp();
+        for (int i = 0; i < count; i++)
+        {
+            var item = index.Take(ChargeAt(i));
+            Check(ReferenceEquals(items[i], item.Value), "wrong size or FIFO order");
+            if (i % 16 == 0) index.Hold(item, ChargeAt(i));
+        }
+        Check(index.Count == 0, "held candidates still active");
+        index.RestoreHeld();
+        for (int i = 0; i < count; i += 16)
+            Check(ReferenceEquals(index.Take(ChargeAt(i)).Value, items[i]), "held candidate lost");
+        Check(index.Count == 0, "candidate leftovers");
+        double take = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        Console.WriteLine($"PASS candidates={count} sizes={sizes} miss={miss} allocated={bytes} retained={retained} " +
+            $"buildMs={build:F2} drainMs={take:F2}");
+    }
+
+    internal static void ProfileCache()
+    {
+        BulkRound(16, 16, true);
+        BulkRound(512, 512, false);
+        BulkRound(512, 512, true);
+    }
+
     internal static void Bulk(bool mixed)
     {
         BulkRound(16, 16, mixed);
@@ -410,6 +512,7 @@ static class CacheChecks
         using var store = new Store(1);
         string reads = store.Area("reads");
         int count = 0, files = folders * 8;
+        long start = 0, waiting = 0, fetching = 0;
         int large = mixed ? folders / 4 : 1;
         bool removed = false;
         Entry[] List(string dir)
@@ -424,11 +527,18 @@ static class CacheChecks
         var fs = new PcDrive.EditVolume(store.Area("stage"), store.Area("history"), null, List,
             (name, length, _) =>
             {
+                long entered = Stopwatch.GetTimestamp();
                 string path = Path.Combine(reads, (++count).ToString());
                 byte[] bytes = new byte[length];
                 bytes[0] = name.StartsWith($"d{folders}\\") ? (byte)91 : (byte)42;
                 File.WriteAllBytes(path, bytes);
-                return new Downloaded(path, Convert.ToHexString(SHA256.HashData(bytes)));
+                var result = new Downloaded(path, Convert.ToHexString(SHA256.HashData(bytes)));
+                if (start != 0)
+                {
+                    waiting += entered - start;
+                    fetching += Stopwatch.GetTimestamp() - entered;
+                }
+                return result;
             }, new Profile { DirTime = 600 }) { CacheLimit = (files - large) * 4096L + large * Slot, ReportChanges = _ => { } };
         void Read(int folder, int item, byte expected)
         {
@@ -445,14 +555,20 @@ static class CacheChecks
         long allocated = GC.GetAllocatedBytesForCurrentThread();
         var timer = Stopwatch.StartNew();
         double pressure, expire;
+        int evicted;
         long pressureBytes;
         using (var locked = File.OpenRead(store.PathOf(2)))
         {
             fs.RefreshListing();
-            for (int i = 0; i < replacements; i++) Read(folders, i, 91);
+            for (int i = 0; i < replacements; i++)
+            {
+                start = Stopwatch.GetTimestamp();
+                Read(folders, i, 91);
+            }
             pressure = timer.Elapsed.TotalMilliseconds;
             pressureBytes = GC.GetAllocatedBytesForCurrentThread() - allocated;
             int remaining = Directory.GetFiles(reads).Length;
+            evicted = count - remaining;
             Check(count == files + replacements && remaining >= files && remaining < files + replacements, "bulk quota");
             if (!mixed) Check(remaining == files, "bulk single-slot quota");
             long charged = Directory.EnumerateFiles(reads).Sum(p => new FileInfo(p).Length == Size ? Slot : 4096L);
@@ -474,6 +590,8 @@ static class CacheChecks
         long after = GC.GetTotalMemory(true);
         GC.KeepAlive(fs);
         Console.WriteLine($"PASS bulk {files} large={large} replacements={replacements} allocated={pressureBytes} " +
+            $"evicted={evicted} waitMs={Stopwatch.GetElapsedTime(0, waiting).TotalMilliseconds:F2} " +
+            $"fetchMs={Stopwatch.GetElapsedTime(0, fetching).TotalMilliseconds:F2} " +
             $"pressureMs={pressure:F2} expireMs={expire:F2} managedBefore={before} managedAfter={after}");
     }
 
