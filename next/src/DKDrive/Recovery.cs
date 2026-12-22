@@ -420,6 +420,7 @@ record RecoveryItem(string PathOnDisk, string Name, bool Complete, string Reason
 // outside the mount, stop and replay paths, which must still see pending data.
 sealed record StageReceipt(string? Baseline)
 {
+    internal SftpEditBase? EditBase { get; init; }
     internal const string PreviousSuffix = ".previous";
 
     static FileStream OpenRecord(string root, string record, out bool historyOnly)
@@ -468,7 +469,8 @@ sealed record StageReceipt(string? Baseline)
             byte[] encrypted = new byte[(int)file.Length];
             file.ReadExactly(encrypted);
             var payload = ProtectedData.Unprotect(encrypted, binding, DataProtectionScope.CurrentUser);
-            if (payload.Length is not (32 or 64)) return item;
+            var editBase = SftpEditBase.Decode(payload);
+            if (payload.Length is not (32 or 64) && editBase == null) return item;
             // A history receipt can never prove the current file. Its lock
             // or size must not prevent verification of the saved snapshot.
             using var source = historyOnly ? null : item.OpenSource();
@@ -505,12 +507,12 @@ sealed record StageReceipt(string? Baseline)
                 }
                 return item;
             }
-            string? baseline = payload.Length == 64 ? Convert.ToHexString(payload.AsSpan(32)) : null;
+            string? baseline = editBase?.Digest ?? (payload.Length == 64 ? Convert.ToHexString(payload.AsSpan(32)) : null);
             return item with
             {
                 Complete = true,
                 InspectedHash = digest,
-                Receipt = new StageReceipt(baseline),
+                Receipt = new StageReceipt(baseline) { EditBase = editBase },
                 Reason = baseline == null ? "PC 저장 확인 · 서버 기준 미확인" : "PC 저장 확인 · 서버 미전송"
             };
         }

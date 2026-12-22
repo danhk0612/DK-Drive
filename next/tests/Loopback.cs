@@ -514,7 +514,7 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
             if (fault == "permissions") permissions = false;
             if (fault == "upload") files["upload"] = "outside";
         }
-        bool result = SftpPublishTrial.TryPublishNames("target", "upload", "backup", replace, files.ContainsKey,
+        bool result = SftpReplacement.TryPublishNames("target", "upload", "backup", replace, files.ContainsKey,
             path => permissions && files.GetValueOrDefault(path) == "initial",
             () => files.GetValueOrDefault("upload") == "pending", Rename, BeforeBackup, BeforeRename,
             () => SftpCreate.NameMatches(files.Keys, "target", false));
@@ -599,7 +599,7 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
             bool missing = fault is "missingIntent" or "renamedIntent" or "legacyOriginal";
             if (!missing) File.WriteAllText(intent, start);
             using (fault == "locked" ? File.Open(intent, FileMode.Open, FileAccess.Read, FileShare.None) : null)
-                Assert.Equal(SftpPublishTrial.Review.Unverified,
+                Assert.Equal(SftpReplacement.Review.Unverified,
                     SftpPublishTrial.Recheck(disconnected, "/", "new.txt", journal, true));
             Assert.Equal("pending", File.ReadAllText(copy));
             if (missing) Assert.False(File.Exists(intent));
@@ -683,7 +683,7 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
             foreach (string name in new[] { "AUX.txt", "space ", "end.", new string('한', 86) })
             {
                 WriteJournal(name);
-                Assert.Equal(SftpPublishTrial.Review.Unverified,
+                Assert.Equal(SftpReplacement.Review.Unverified,
                     SftpPublishTrial.Recheck(disconnected, "/", name, journal, true));
             }
             // Reaching the disconnected client proves that a local match alone cannot certify success.
@@ -949,7 +949,7 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
                 SftpPublishTrial.CaptureBase(client, "/", "문서.js", SHA256.HashData("initial"u8)));
             var journal = At($"edited.{Guid.NewGuid():N}.json");
             File.WriteAllText(journal, "{");
-            Assert.Equal(SftpPublishTrial.Review.Unverified,
+            Assert.Equal(SftpReplacement.Review.Unverified,
                 SftpPublishTrial.Recheck(client, "/", "문서.js", journal, true));
             var entryId = Guid.NewGuid();
             var newJournal = At($"copy.{entryId:N}.json");
@@ -961,7 +961,7 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
             };
             File.WriteAllBytes(newJournal, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(entry));
             var recovery = At("copy");
-            Assert.Equal(SftpPublishTrial.Review.Unverified,
+            Assert.Equal(SftpReplacement.Review.Unverified,
                 SftpPublishTrial.Recheck(client, "/", "문서.js", newJournal, true));
             File.Copy(file, recovery);
             var existingIntent = Path.ChangeExtension(newJournal, "intent");
@@ -970,30 +970,30 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
                 entry.Target, entry.Id, Original = entry.Edited, entry.Edited, OriginalAccess = entry.NewFileAccess
             }));
             using (var disconnected = new Renci.SshNet.SftpClient("127.0.0.1", port, "test", secret))
-                Assert.Equal(SftpPublishTrial.Review.Unverified,
+                Assert.Equal(SftpReplacement.Review.Unverified,
                     SftpPublishTrial.Recheck(disconnected, "/", "문서.js", existingIntent, true));
-            Assert.Equal(SftpPublishTrial.Review.Unverified,
+            Assert.Equal(SftpReplacement.Review.Unverified,
                 SftpPublishTrial.Recheck(client, "/", "문서.js", newJournal, true));
             File.Move(existingIntent, existingIntent + ".saved");
             var originalTime = File.GetLastWriteTimeUtc(recovery);
             File.WriteAllText(recovery, "changed");
             File.SetLastWriteTimeUtc(recovery, originalTime);
-            Assert.Equal(SftpPublishTrial.Review.Unverified,
+            Assert.Equal(SftpReplacement.Review.Unverified,
                 SftpPublishTrial.Recheck(client, "/", "문서.js", newJournal, true));
             File.WriteAllText(recovery, "initial");
             using (File.Open(recovery, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
-                Assert.Equal(SftpPublishTrial.Review.Unverified,
+                Assert.Equal(SftpReplacement.Review.Unverified,
                     SftpPublishTrial.Recheck(client, "/", "문서.js", newJournal, true));
             // A matching digest alone is insufficient. This server cannot verify ownership.
-            Assert.Equal(SftpPublishTrial.Review.TargetChanged,
+            Assert.Equal(SftpReplacement.Review.TargetChanged,
                 SftpPublishTrial.Recheck(client, "/", "문서.js", newJournal, true));
             File.WriteAllBytes(newJournal, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
                 new { entry.Target, entry.Id, Original = entry.Edited, entry.Edited, entry.NewFileAccess, OriginalAccess = entry.NewFileAccess }));
-            Assert.Equal(SftpPublishTrial.Review.Unverified,
+            Assert.Equal(SftpReplacement.Review.Unverified,
                 SftpPublishTrial.Recheck(client, "/", "문서.js", newJournal, true));
             File.WriteAllBytes(newJournal, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
                 new { entry.Target, entry.Id, entry.Original, entry.Edited, NewFileAccess = new { Owner = 1, Group = 1 } }));
-            Assert.Equal(SftpPublishTrial.Review.Unverified,
+            Assert.Equal(SftpReplacement.Review.Unverified,
                 SftpPublishTrial.Recheck(client, "/", "문서.js", newJournal, true));
             Assert.Equal("initial", File.ReadAllText(file));
             using var verify = new Renci.SshNet.SftpClient("127.0.0.1", port, "test", secret);
@@ -1020,7 +1020,7 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
                 entry.Target, entry.Id, entry.Original, entry.Edited, OriginalAccess = (object?)null
             }));
             File.WriteAllBytes(newJournal, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(entry));
-            Assert.Equal(SftpPublishTrial.Review.TargetChanged,
+            Assert.Equal(SftpReplacement.Review.TargetChanged,
                 SftpPublishTrial.Recheck(client, "/", "문서.js", newJournal, true));
             foreach (var suffix in new[] { ".a", ".b", ".upload", ".original" })
             {
@@ -1047,7 +1047,7 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
             Assert.Equal("/new.js", intent.RootElement.GetProperty("Target").GetString());
             Assert.Equal(SHA256.HashData(File.ReadAllBytes(local)), intent.RootElement.GetProperty("Edited").GetBytesFromBase64());
             Assert.Contains(intent.RootElement.GetProperty("Id").GetGuid().ToString("N"), create.Upload);
-            Assert.Equal(SftpPublishTrial.Review.Unverified,
+            Assert.Equal(SftpReplacement.Review.Unverified,
                 SftpPublishTrial.Recheck(client, "/", "new.js", create.Journal, true));
             Assert.False(File.Exists(At("files/new.js")));
             Assert.Equal("pending", File.ReadAllText(local));

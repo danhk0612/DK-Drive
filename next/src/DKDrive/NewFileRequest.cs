@@ -13,8 +13,13 @@ internal sealed class NewFileRequest(MountPlan plan, Profile profile)
         // Older requests refer to the live stage. New requests pin an independent copy by ID.
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public string? Source { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public SftpEditBase? Original { get; init; }
     }
-    internal sealed record Result(string? Name, Guid? Id, SftpCreate.Confirmation Status);
+    internal sealed record Result(string? Name, Guid? Id, SftpCreate.Confirmation Status)
+    {
+        public bool Replacement { get; init; }
+    }
     sealed record Prepared(Entry Request, Permissions Access);
 
     readonly string state = plan.CachePath(profile);
@@ -77,7 +82,8 @@ internal sealed class NewFileRequest(MountPlan plan, Profile profile)
     }
 
     // Re-read the protected receipt even when the caller still has a previously verified row.
-    internal FileStream HoldCurrent(RecoveryItem item, string? destination = null, CancellationToken token = default)
+    internal FileStream HoldCurrent(RecoveryItem item, string? destination = null, CancellationToken token = default,
+        bool replace = false)
     {
         token.ThrowIfCancellationRequested();
         if (profile.ReadOnly || profile.Id == Guid.Empty || !item.Complete || item.PreviousEdit ||
@@ -88,8 +94,11 @@ internal sealed class NewFileRequest(MountPlan plan, Profile profile)
         _ = SftpCreate.RelativePath(profile, item.Name);
         destination ??= item.Name;
         _ = SftpCreate.RelativePath(profile, destination);
+        if (replace && (destination != item.Name || item.Receipt.EditBase is not { } original ||
+            original.Digest != item.Receipt.Baseline || original.Digest == Convert.ToHexString(item.InspectedHash)))
+            throw new SftpCreate.Rejected("교체할 변경 내용이나 편집 시작 기록이 없습니다. 새 이름으로 저장하세요.");
         if (destination.Contains('/') || Path.GetDirectoryName(destination) != Path.GetDirectoryName(item.Name) ||
-            (item.Receipt.Baseline != null && destination.Equals(item.Name, StringComparison.OrdinalIgnoreCase)))
+            (!replace && item.Receipt.Baseline != null && destination.Equals(item.Name, StringComparison.OrdinalIgnoreCase)))
             throw new SftpCreate.Rejected("같은 폴더에서 원본과 구분되는 새 파일 이름을 선택하세요.");
         RecoveryItem.CheckWorkPath(plan.Root, item.PathOnDisk);
         var held = File.OpenRead(item.PathOnDisk);
@@ -178,7 +187,7 @@ internal sealed class NewFileRequest(MountPlan plan, Profile profile)
     internal FileStream Prepare(Entry entry, Permissions access) =>
         Write(Slot(entry.Name) + ".ready", new Prepared(entry, access));
 
-    // Only the live submitter can attest that it has not attempted a remote mutation.
+    // Only the live submitter can attest that no content or target rename was attempted.
     // Never infer that fact on restart from the absence of a proof.
     internal void ArchiveUnsent(Entry entry, FileStream request)
     {
@@ -208,7 +217,7 @@ internal sealed class NewFileRequest(MountPlan plan, Profile profile)
         if (entry.Id == Guid.Empty || entry.Id != selected.Id || entry.Name != selected.Name)
             throw new RecoveryChanged();
         var path = LocalPath(entry);
-        var item = new RecoveryItem(path, entry.Name, true, "신규 전송 요청의 PC 사본")
+        var item = new RecoveryItem(path, entry.Name, true, "전송 요청의 PC 사본")
         {
             CacheBase = plan.Root, InspectedHash = Convert.FromHexString(entry.Digest)
         };
@@ -251,15 +260,73 @@ internal sealed class NewFileRequest(MountPlan plan, Profile profile)
         FinishVerified(selected, (entry, access) =>
             NewFileObservation.Query(plan, profile, secret, entry, access, token), token);
 
+    internal Result Restore(Result selected, string secret, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (profile.ReadOnly || selected is not { Replacement: true, Name: not null, Id: not null,
+            Status: SftpCreate.Confirmation.RestoreAvailable }) throw new RecoveryChanged();
+        return Inspect(Slot(selected.Name), (entry, access) =>
+            NewFileObservation.Query(plan, profile, secret, entry, access, token, restore: true), selected, token);
+    }
+
+    internal void ExportChangedBackup(Result selected, string secret, string destination, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (selected is not { Replacement: true, Name: not null, Id: not null,
+            Status: SftpCreate.Confirmation.BackupChanged }) throw new RecoveryChanged();
+        destination = plan.CheckExportDestination(profile, destination);
+        bool saved = false;
+        Inspect(Slot(selected.Name), (entry, access) =>
+        {
+            saved = SftpReplacement.Export(plan, profile, secret, entry, destination, token);
+            return SftpCreate.Confirmation.Unverified;
+        }, selected, token);
+        if (!saved) throw new RecoveryChanged();
+    }
+
     internal bool FinishVerified(Result selected, Func<Entry, Permissions, SftpCreate.Confirmation> observe,
         CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
-        return selected is { Status: SftpCreate.Confirmation.Confirmed, Name: not null, Id: not null } &&
-            Inspect(Slot(selected.Name), observe, selected, token, finish: true).Status == SftpCreate.Confirmation.Confirmed;
+        return selected is { Name: not null, Id: not null } &&
+            (selected.Status == SftpCreate.Confirmation.Confirmed ||
+             selected.Replacement && selected.Status == SftpCreate.Confirmation.OriginalPresent) &&
+            Inspect(Slot(selected.Name), observe, selected, token, finish: true).Status == selected.Status;
     }
 
     string Completed(Guid id) => Path.Combine(Folder, "completed", id.ToString("N"));
+
+    // A verified publication is the only point at which the next editing session
+    // may use the uploaded version as its baseline. Never rebase a later PC save.
+    void AdvanceBaseline(Entry entry, CancellationToken token)
+    {
+        if (entry.Original is not { } original) return;
+        var binding = StageReceipt.Binding(profile.Id, Path.GetFileName(state), entry.Name);
+        var receipt = Path.Combine(state, "receipts", Convert.ToHexString(binding));
+        var stage = Path.Combine(state, "stage", entry.Name);
+        RecoveryItem.CheckWorkPath(plan.Root, stage);
+        RecoveryItem.CheckWorkPath(plan.Root, receipt);
+        if (!File.Exists(stage) || !File.Exists(receipt)) return;
+        using var edit = File.OpenRead(stage);
+        var digest = RecoveryItem.ReviewHash(edit, token);
+        if (Convert.ToHexString(digest) != entry.Digest) return;
+        using var held = File.OpenRead(receipt);
+        if (held.Length is < 1 or > 4096) return;
+        var bytes = new byte[held.Length];
+        held.ReadExactly(bytes);
+        var previous = ProtectedData.Unprotect(bytes, binding, DataProtectionScope.CurrentUser);
+        if (SftpEditBase.Decode(previous) != original || !previous.AsSpan(0, 32).SequenceEqual(digest)) return;
+        byte[] payload = SftpEditBase.Encode([.. digest, .. digest], original with { Digest = entry.Digest });
+        var next = ProtectedData.Protect(payload, binding, DataProtectionScope.CurrentUser);
+        var temp = receipt + "." + Guid.NewGuid().ToString("N");
+        using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            output.Write(next);
+            output.Flush(true);
+        }
+        held.Dispose();
+        File.Move(temp, receipt, overwrite: true);
+    }
 
     FileStream OpenProof(string slot, Guid id)
     {
@@ -302,13 +369,16 @@ internal sealed class NewFileRequest(MountPlan plan, Profile profile)
             using var request = Open(slot + ".request");
             var entry = Read<Entry>(request);
             if (entry.Id == Guid.Empty || Slot(entry.Name) != slot) return pending;
-            if (selected != null && (selected.Id != entry.Id || selected.Name != entry.Name)) return pending;
-            pending = pending with { Name = entry.Name, Id = entry.Id };
+            if (selected != null && (selected.Id != entry.Id || selected.Name != entry.Name ||
+                selected.Replacement != (entry.Original != null))) return pending;
+            pending = pending with { Name = entry.Name, Id = entry.Id, Replacement = entry.Original != null };
             if (observe == null) return pending;
             using var proof = OpenProof(slot, entry.Id);
             var prepared = Read<Prepared>(proof);
             if (prepared.Request != entry ||
                 prepared.Access is not { Owner: >= 0, Group: >= 0, Mode: >= 0 and <= 511 }) return pending;
+            if (entry.Original is { } original && (entry.Name != entry.Source || original.Access != prepared.Access ||
+                !original.Applies(entry.Target, entry.Fingerprint) || original.Digest == entry.Digest)) return pending;
             if (Pin().Fingerprint != entry.Fingerprint)
             {
                 if (selected != null) throw new MountPlan.ReadHostKeyFailure(true);
@@ -322,7 +392,11 @@ internal sealed class NewFileRequest(MountPlan plan, Profile profile)
             var result = observe(entry, prepared.Access);
             token.ThrowIfCancellationRequested();
             if (Pin().Fingerprint != entry.Fingerprint) return pending;
-            if (finish && result == SftpCreate.Confirmation.Confirmed) Archive(slot, entry.Id, request, proof);
+            if (finish && result == selected!.Status)
+            {
+                if (result == SftpCreate.Confirmation.Confirmed) AdvanceBaseline(entry, token);
+                Archive(slot, entry.Id, request, proof);
+            }
             return pending with { Status = result };
         }
         catch (Exception ex) when (selected != null && ex is MountPlan.ReadCredentialRejected or MountPlan.ReadHostKeyFailure)

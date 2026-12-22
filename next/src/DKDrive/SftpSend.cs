@@ -9,20 +9,37 @@ namespace DKDrive;
 internal static class SftpSend
 {
     internal static bool Submit(MountPlan plan, Profile profile, string secret, RecoveryItem item,
-        string destination, CancellationToken token)
+        string destination, CancellationToken token) => Send(plan, profile, secret, item, destination, token, false);
+
+    internal static bool Replace(MountPlan plan, Profile profile, string secret, RecoveryItem item,
+        CancellationToken token) => Send(plan, profile, secret, item, item.Name, token, true);
+
+    static bool Send(MountPlan plan, Profile profile, string secret, RecoveryItem item,
+        string destination, CancellationToken token, bool replace)
     {
         var store = new NewFileRequest(plan, profile);
-        using var local = store.HoldCurrent(item, destination, token);
+        using var local = store.HoldCurrent(item, destination, token, replace);
         var pin = store.Pin();
+        var original = replace ? item.Receipt!.EditBase : null;
+        if (replace && original?.Fingerprint != pin.Fingerprint)
+            throw new SftpCreate.Rejected("편집을 시작한 서버와 지문이 달라 교체하지 않습니다.");
         return NewFileObservation.Connected(profile, secret, plan, pin, writer =>
         {
             var target = store.Target(destination, writer.WorkingDirectory);
             bool Available() => SftpCreate.CheckName(writer, target, false, token) && !writer.Exists(target);
-            if (!Available())
-                throw new SftpCreate.Rejected("같은 이름이 있거나 폴더를 확인할 수 없습니다. 새 이름을 선택하세요.");
+            bool OriginalIntact(string path) => original != null && original.Applies(target, pin.Fingerprint) &&
+                SftpEditBase.Matches(writer, path, original.Digest, original.Access, token);
+            void CheckTarget()
+            {
+                if (replace ? !OriginalIntact(target) : !Available())
+                    throw new SftpCreate.Rejected(replace
+                        ? "서버의 경로·내용·권한이 편집 전과 달라 교체를 중단했습니다."
+                        : "같은 이름이 있거나 폴더를 확인할 수 없습니다. 새 이름을 선택하세요.");
+            }
+            CheckTarget();
 
             var entry = new NewFileRequest.Entry(Guid.NewGuid(), destination, target,
-                Convert.ToHexString(item.InspectedHash!), pin.Fingerprint) { Source = item.Name };
+                Convert.ToHexString(item.InspectedHash!), pin.Fingerprint) { Source = item.Name, Original = original };
             var prefix = target[..(target.LastIndexOf('/') + 1)] + ".dk-" + entry.Id.ToString("N");
             var upload = prefix + ".upload";
             token.ThrowIfCancellationRequested();
@@ -31,7 +48,7 @@ internal static class SftpSend
             {
                 try
                 {
-                    if (!Available()) throw new SftpCreate.Rejected("같은 이름이 먼저 등록됐습니다. 새 이름을 선택하세요.");
+                    CheckTarget();
                     if (store.Pin() != pin) throw new MountPlan.ReadHostKeyFailure(true);
                     return store.OpenSnapshot(entry, token);
                 }
@@ -42,27 +59,46 @@ internal static class SftpSend
                 }
             }
             using var snapshot = VerifyBeforeWrite();
-            if (!CheckRename(writer, prefix, token)) return false;
 
-            token.ThrowIfCancellationRequested();
-            NewFileRequest.Permissions? access;
-            using (var output = writer.Open(upload, FileMode.CreateNew, FileAccess.Write))
+            FileStream PrepareUpload(out NewFileRequest.Permissions access)
             {
-                access = NewFileObservation.ReadAccess(writer, upload);
-                if (access == null) return false;
-                using var proof = store.Prepare(entry, access);
-                snapshot.CopyToAsync(output, token).GetAwaiter().GetResult();
+                FileStream? proof = null;
+                try
+                {
+                    if (!CheckRename(writer, prefix, token))
+                        throw new SftpCreate.Rejected("이 서버에서 이름 선점을 보호할 수 없어 전송을 중단했습니다. 시험용 임시 파일이 남을 수 있습니다.");
+                    token.ThrowIfCancellationRequested();
+                    using var output = writer.Open(upload, FileMode.CreateNew, FileAccess.Write);
+                    var permissions = NewFileObservation.ReadAccess(writer, upload);
+                    if (permissions == null || (original != null && original.Access != permissions))
+                        throw new SftpCreate.Rejected("임시 파일 권한을 확인할 수 없거나 원본과 다릅니다. 빈 임시 파일이 남을 수 있습니다.");
+                    access = permissions;
+                    proof = store.Prepare(entry, permissions);
+                    snapshot.CopyToAsync(output, token).GetAwaiter().GetResult();
+                    return proof;
+                }
+                catch
+                {
+                    if (proof == null) store.ArchiveUnsent(entry, request);
+                    else proof.Dispose();
+                    throw;
+                }
             }
-            if (!SftpCreate.CheckName(writer, upload, true, token) ||
-                NewFileObservation.ReadAccess(writer, upload) != access) return false;
-            using (var input = writer.OpenRead(upload))
-                if (Convert.ToHexString(RecoveryItem.ReviewHash(input, token)) != entry.Digest) return false;
-            if (NewFileObservation.ReadAccess(writer, upload) != access || !Available() || store.Pin() != pin)
-                return false;
-            token.ThrowIfCancellationRequested();
-            // Standard SFTP rename refuses an occupied destination. Never use POSIX rename here.
-            writer.RenameFile(upload, target, false);
-            var selected = new NewFileRequest.Result(destination, entry.Id, SftpCreate.Confirmation.Unverified);
+            using var prepared = PrepareUpload(out var access);
+            bool UploadIntact() => SftpEditBase.Matches(writer, upload, entry.Digest, access, token);
+            void Rename(string from, string to)
+            {
+                // After moving the original, complete the guarded publication even if
+                // cancellation arrives. A conflict leaves the backup for explicit restore.
+                if (store.Pin() != pin || !SftpCreate.CheckName(writer, to, false, token)) throw new RecoveryChanged();
+                token.ThrowIfCancellationRequested();
+                writer.RenameFile(from, to, false);
+                if (from == target) token = CancellationToken.None;
+            }
+            if (!SftpReplacement.TryPublishNames(target, upload, prefix + ".original", replace, writer.Exists,
+                OriginalIntact, UploadIntact, Rename, null, null, Available)) return false;
+            var selected = new NewFileRequest.Result(destination, entry.Id, SftpCreate.Confirmation.Unverified)
+                { Replacement = replace };
             return store.Query(selected, secret, token).Status == SftpCreate.Confirmation.Confirmed;
         }, token);
     }

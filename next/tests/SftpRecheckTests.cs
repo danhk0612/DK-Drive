@@ -1,6 +1,6 @@
 using DKDrive;
 using Xunit;
-using Review = DKDrive.SftpPublishTrial.Review;
+using Review = DKDrive.SftpReplacement.Review;
 
 public class SftpRecheckTests
 {
@@ -85,7 +85,7 @@ public class SftpRecheckTests
     public void NewUploadStopsOnLateAlias()
     {
         var names = new List<string> { "upload" };
-        Assert.False(SftpPublishTrial.TryPublishNames("target", "upload", "backup", false, names.Contains,
+        Assert.False(SftpReplacement.TryPublishNames("target", "upload", "backup", false, names.Contains,
             _ => throw new InvalidOperationException(), () => true, (_, _) => throw new InvalidOperationException(),
             null, () => names.Add("TARGET"), () => SftpCreate.NameMatches(names, "target", false)));
         Assert.Equal(new[] { "upload", "TARGET" }, names);
@@ -115,7 +115,7 @@ public class SftpRecheckTests
             Action<int>? duringBackupRead = null, Action? afterRename = null)
         {
             int reads = 0, backups = 0;
-            return SftpPublishTrial.RecheckExisting("target", "upload", "backup", restore, Files.ContainsKey,
+            return SftpReplacement.RecheckExisting("target", "upload", "backup", restore, Files.ContainsKey,
                 name =>
                 {
                     if (name == "backup") duringBackupRead?.Invoke(++backups);
@@ -197,7 +197,7 @@ public class SftpRecheckTests
         foreach (bool occupied in new[] { false, true })
         {
             var names = new HashSet<string> { "target", "upload" };
-            bool published = SftpPublishTrial.TryPublishNames("target", "upload", "backup", true,
+            bool published = SftpReplacement.TryPublishNames("target", "upload", "backup", true,
                 names.Contains, path =>
                 {
                     if (occupied) names.Add("backup");
@@ -211,7 +211,7 @@ public class SftpRecheckTests
         // The upload can also vanish while the already moved original is being read.
         var files = new HashSet<string> { "target", "upload" };
         int backupReads = 0;
-        Assert.False(SftpPublishTrial.TryPublishNames("target", "upload", "backup", true,
+        Assert.False(SftpReplacement.TryPublishNames("target", "upload", "backup", true,
             files.Contains, path =>
             {
                 if (path == "backup" && ++backupReads == 2) files.Remove("upload");
@@ -356,7 +356,7 @@ public class SftpRecheckTests
     {
         var files = new Dictionary<string, string> { ["target"] = "initial", ["upload"] = "edited" };
         int reads = 0;
-        bool published = SftpPublishTrial.TryPublishNames("target", "upload", "backup", true, files.ContainsKey,
+        bool published = SftpReplacement.TryPublishNames("target", "upload", "backup", true, files.ContainsKey,
             path =>
             {
                 if (path == "backup" && ++reads == 2) files["upload"] = "outside";
@@ -377,7 +377,7 @@ public class SftpRecheckTests
     {
         var files = new HashSet<string> { "target", "upload" };
         int moves = 0;
-        Assert.False(SftpPublishTrial.TryPublishNames("target", "upload", "backup", true,
+        Assert.False(SftpReplacement.TryPublishNames("target", "upload", "backup", true,
             files.Contains, files.Contains, () => files.Contains("upload"), (from, to) =>
             {
                 moves++;
@@ -396,7 +396,7 @@ public class SftpRecheckTests
         foreach (string alias in new[] { "backup", "upload", "target" })
         {
             var trial = new Trial(published);
-            var result = SftpPublishTrial.RecheckExisting("target", "upload", "backup", true,
+            var result = SftpReplacement.RecheckExisting("target", "upload", "backup", true,
                 trial.Files.ContainsKey, _ => true, _ => true, () => true,
                 (_, _) => throw new InvalidOperationException(), (name, present) => name != alias);
             Assert.Equal(Review.Unverified, result);
@@ -416,7 +416,7 @@ public class SftpRecheckTests
             bool Save(string text, Func<byte[], bool> verify, CancellationToken token = default)
             {
                 using var source = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(text));
-                return SftpPublishTrial.SaveCandidate(source, original, destination, verify, token);
+                return SftpReplacement.SaveCandidate(source, original, destination, verify, token);
             }
             Assert.False(Save("original", _ => throw new InvalidOperationException()));
             Assert.False(Save("mixed", hash => hash.SequenceEqual(expected)));

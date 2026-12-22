@@ -233,7 +233,7 @@ sealed partial class MainWindow
                 return;
             }
             review.Add(p.Id);
-            Notice(p, count == 0 ? "복구 확인 필요 · 신규 전송 요청" : $"복구 확인 필요 · {count}개 전송 보류");
+            Notice(p, count == 0 ? "복구 확인 필요 · 전송 요청" : $"복구 확인 필요 · {count}개 전송 보류");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -753,7 +753,7 @@ sealed partial class MainWindow
 #if WINFSP_DEV
             try
             {
-                if (editPc) await session.StartPc(plan, p, cmd, resume);
+                if (editPc) await session.StartPc(plan, p, cmd, secret, resume);
                 else await session.Start(cmd, p.Drive);
             }
 #else

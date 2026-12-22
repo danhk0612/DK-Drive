@@ -201,8 +201,8 @@ sealed class Editor : Window
         Line("추천 설정", (usage, 163), (summary, 0));
         var auto = Check("프로그램 시작 시 자동 연결", p.Auto);
 #if WINFSP_DEV
-        var manualSend = Check("새 파일·폴더 생성 허용", p.Protocol == "SFTP" && !invalidPort && !p.ReadOnly);
-        const string sendHint = "연결 해제 후 복구 확인에서 새 파일을 전송하거나 설정 버튼을 우클릭해 서버에 폴더를 만들 수 있습니다. 자동 전송과 덮어쓰기는 하지 않습니다.";
+        var manualSend = Check("수동 서버 쓰기 허용", p.Protocol == "SFTP" && !invalidPort && !p.ReadOnly);
+        const string sendHint = "연결 해제 후 복구 확인에서 파일 전송 또는 조건부 교체를 선택합니다. 교체는 매번 별도로 확인합니다. 설정 버튼을 우클릭해 폴더를 만들 수 있습니다.";
         Tips.SetToolTip(manualSend, sendHint);
         manualSend.AccessibleDescription = sendHint;
 #endif

@@ -29,7 +29,7 @@ internal static class NewFileObservation
     }
 
     internal static SftpCreate.Confirmation Query(MountPlan plan, Profile p, string secret,
-        NewFileRequest.Entry entry, NewFileRequest.Permissions access, CancellationToken token)
+        NewFileRequest.Entry entry, NewFileRequest.Permissions access, CancellationToken token, bool restore = false)
     {
         token.ThrowIfCancellationRequested();
         _ = SftpCreate.RelativePath(p, entry.Name);
@@ -40,7 +40,9 @@ internal static class NewFileObservation
         {
             if (store.Target(entry.Name, reader.WorkingDirectory) != entry.Target)
                 return SftpCreate.Confirmation.Unverified;
-            var status = Observe(reader, entry, access, token);
+            var status = entry.Original != null
+                ? SftpReplacement.Observe(reader, store, entry, pin, restore && !p.ReadOnly, token)
+                : Observe(reader, entry, access, token);
             token.ThrowIfCancellationRequested();
             return store.Pin() == pin ? status : SftpCreate.Confirmation.Unverified;
         }, token);

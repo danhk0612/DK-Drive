@@ -645,6 +645,11 @@ if (args is ["--verify-origins"])
     OriginChecks.Run();
     return;
 }
+if (args is ["--verify-edit-base"])
+{
+    EditBaseChecks.Run();
+    return;
+}
 if (args is ["--many-folders"])
 {
     FolderChecks.Run();

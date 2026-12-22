@@ -57,7 +57,7 @@ sealed class Receipts(string state, Guid profile)
 
     public Action<string> BeforeCommit;
 
-    public void Seal(string relative, FileStream file, string baseline)
+    public void Seal(string relative, FileStream file, string baseline, SftpEditBase evidence = null)
     {
         string path = Child(stage, relative);
         string record = Record(relative);
@@ -67,6 +67,7 @@ sealed class Receipts(string state, Guid profile)
         // second digest identifies the only server revision observed before edit.
         byte[] digest = SHA256.HashData(source);
         byte[] payload = baseline == null ? digest : [.. digest, .. Convert.FromHexString(baseline)];
+        if (baseline != null && evidence?.Digest == baseline) payload = SftpEditBase.Encode(payload, evidence);
         byte[] bytes = ProtectedData.Protect(payload, Binding(relative), DataProtectionScope.CurrentUser);
         var tmp = Child(records, Guid.NewGuid().ToString("N"));
         using (var output = File.Open(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))

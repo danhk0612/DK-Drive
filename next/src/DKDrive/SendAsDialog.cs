@@ -10,9 +10,12 @@ sealed class SendAsDialog : Window
     internal SendAsDialog(MountPlan plan, Profile profile, RecoveryItem item, Func<Form, string?> getSecret,
         Func<bool> current)
     {
-        Text = $"DK-Drive · 새 파일 전송 · {profile.Drive} {profile.Name}";
+        bool canReplace = !profile.ReadOnly && item.Receipt?.EditBase is { } original &&
+            item.InspectedHash != null && original.Digest != Convert.ToHexString(item.InspectedHash);
+        Text = $"DK-Drive · 파일 전송 · {profile.Drive} {profile.Name}";
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new(600, 276);
+        int extra = canReplace ? 44 : 0;
+        ClientSize = new(600, 276 + extra);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = MinimizeBox = false;
         var from = Caption("선택한 PC 저장본 · 같은 서버 폴더에만 전송합니다.");
@@ -29,12 +32,26 @@ sealed class SendAsDialog : Window
         name.AccessibleName = "서버에 만들 파일 이름";
         if (item.Receipt is { Baseline: null }) name.Text = Path.GetFileName(item.Name);
         var status = Caption("전송 후에도 PC 저장본과 전송 요청이 남습니다.");
-        status.SetBounds(16, 154, 568, 54);
+        status.SetBounds(16, 154 + extra, 568, 54);
         status.AccessibleName = "전송 결과";
         var send = Btn("새 파일로 전송");
-        send.SetBounds(272, 222, 162, 36);
+        send.SetBounds(272, 222 + extra, 162, 36);
         var close = Btn("닫기");
-        close.SetBounds(448, 222, 136, 36);
+        close.SetBounds(448, 222 + extra, 136, 36);
+        var replace = new CheckBox { Text = "편집 전 원본을 확인하고 서버 파일 교체", Visible = canReplace };
+        replace.SetBounds(16, 156, 568, 34);
+        replace.CheckedChanged += (_, _) =>
+        {
+            bool replacing = replace.Checked;
+            name.Enabled = !replacing;
+            label.Text = replacing ? "교체 대상은 위에 표시된 원래 서버 경로입니다."
+                : "서버에 만들 파일 이름 · 기존 파일은 덮어쓰지 않습니다.";
+            send.Text = replacing ? "원본 교체…" : "새 파일로 전송";
+            status.Text = replacing
+                ? "서버 원본은 백업으로 남습니다. 교체 중 중단되면 원래 경로가 비어 있을 수 있습니다."
+                : "전송 후에도 PC 저장본과 전송 요청이 남습니다.";
+        };
+        Controls.Add(replace);
         Controls.AddRange([from, source, label, name, status, send, close]);
         ActiveControl = name;
         CancelButton = close;
@@ -49,19 +66,28 @@ sealed class SendAsDialog : Window
         };
         send.Click += async (_, _) =>
         {
-            if (Attempted) return;
+            if (Attempted || profile.ReadOnly) return;
+            bool replacing = canReplace && replace.Checked;
             var leaf = name.Text;
-            if (leaf.Contains('/') || leaf.Contains('\\') || !SftpCreate.ValidName(leaf) ||
+            if (!replacing && (leaf.Contains('/') || leaf.Contains('\\') || !SftpCreate.ValidName(leaf) ||
                 (item.Receipt?.Baseline != null &&
-                    leaf.Equals(Path.GetFileName(item.Name), StringComparison.OrdinalIgnoreCase)))
+                    leaf.Equals(Path.GetFileName(item.Name), StringComparison.OrdinalIgnoreCase))))
             {
                 status.Text = "경로를 제외하고 원본과 구분되는 새 파일 이름을 입력하세요.";
                 name.Select();
                 return;
             }
-            string destination = Path.Combine(Path.GetDirectoryName(item.Name) ?? "", leaf);
-            if (MessageBox.Show(this, $"서버에 새 파일을 만들까요?\n\n{destination}", Text,
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            string destination = replacing ? item.Name : Path.Combine(Path.GetDirectoryName(item.Name) ?? "", leaf);
+            string question = replacing
+                ? "서버 원본을 백업으로 옮기고 PC 편집본으로 교체할까요?\n\n" +
+                  "교체 중에는 원래 경로가 비며, 중단되면 복원이 필요할 수 있습니다. " +
+                  "열려 있던 파일의 늦은 저장은 백업에 남을 수 있습니다.\n\n" +
+                  "권한은 POSIX 소유자·그룹·모드만 확인합니다. NAS별 접근 권한(ACL)은 보장되지 않습니다. " +
+                  "교체가 허용된 신뢰할 수 있는 개인 공유 폴더에서만 진행하세요."
+                : "서버에 새 파일을 만들까요?";
+            if (MessageBox.Show(this, $"{question}\n\n{destination}", Text,
+                MessageBoxButtons.YesNo, replacing ? MessageBoxIcon.Warning : MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return;
             string? secret = getSecret(this);
             if (secret == null || (secret.Length == 0 && profile.Key.Length == 0)) return;
@@ -72,6 +98,7 @@ sealed class SendAsDialog : Window
                 return;
             }
             Attempted = true;
+            replace.Enabled = false;
             name.ReadOnly = true;
             send.Enabled = false;
             close.Text = "취소";
@@ -81,8 +108,9 @@ sealed class SendAsDialog : Window
             const string unknown = "전송 결과 미확인 · 다시 보내기 전에 ‘전송 상태’와 서버 폴더를 확인하세요.";
             try
             {
-                bool confirmed = await Task.Run(() =>
-                    SftpSend.Submit(plan, profile, secret, item, destination, cancel.Token), cancel.Token);
+                bool confirmed = await Task.Run(() => replacing
+                    ? SftpSend.Replace(plan, profile, secret, item, cancel.Token)
+                    : SftpSend.Submit(plan, profile, secret, item, destination, cancel.Token), cancel.Token);
                 status.Text = confirmed
                     ? "서버 파일과 요청 내용이 일치합니다. ‘전송 상태’에서 조회 후 확인 종료하세요."
                     : unknown;

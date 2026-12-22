@@ -32,6 +32,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         }
         public string Seed;
         public string Preview;
+        public SftpEditBase EditBase;
         public long OpenGeneration;
         // A rejected overwrite may close without Cleanup. Track which handles
         // actually changed bytes so an idle handle cannot cancel another save.
@@ -607,6 +608,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             if (!entries.TryAdd(name, new Entry(name, false, file.Length, (ulong)File.GetLastWriteTimeUtc(file.SafeFileHandle).ToFileTimeUtc()))) throw new RecoveryChanged();
             EditableChildren(Parent(name)).Add(name);
             AddOrigin(name, item.Receipt.Baseline);
+            if (item.Receipt.EditBase != null) GetNode(name).EditBase = item.Receipt.EditBase;
             local.Add(name);
             for (var dir = Parent(name); dir.Length != 0; dir = Parent(dir))
             {
@@ -1056,6 +1058,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     }
 
     protected virtual void Observed(Entry entry, string hash) { }
+    protected virtual SftpEditBase CaptureOriginal(string name, string digest) => null;
 
     void RememberOrigin(string name, string hash)
     {
@@ -1241,7 +1244,17 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                     string folder = Receipts.Child(Parent(stage), "preview");
                     try
                     {
+                        // Only an initial, unambiguous server preview may acquire
+                        // replacement evidence. Never retrofit it to a staged edit.
+                        long generation = generationId;
+                        string digest = OriginParent(name)?.Files.GetValueOrDefault(name);
                         small.TryGetValue(name, out var verified);
+                        var evidence = digest == null ? null : CaptureOriginal(name, digest);
+                        if (!node.Linked || node.Name != name || !ReadCurrent(generation) || Offline ||
+                            local.Contains(name) || reads.GetValueOrDefault(name) != cache ||
+                            small.GetValueOrDefault(name) != verified)
+                            return retryLength ? OpenFile(raw, access, out n, out d, out info, false) : STATUS_IO_DEVICE_ERROR;
+                        node.EditBase = evidence;
                         long length = verified?.LongLength ?? entries[name].Size;
                         RequireSpace(length);
                         Directory.CreateDirectory(folder);
@@ -1730,6 +1743,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         local.Add(dest);
         nodes[dest] = node;
         node.Seed = null;
+        node.EditBase = null;
         node.Name = dest;
         entries[dest] = new Entry(dest, false, f.Length, node.LastWrite);
         listings.Remove(Parent(dest));
@@ -1741,7 +1755,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     {
         // A failed commit must not be retried by a no-op open or a rename.
         node.Save = SaveState.Unconfirmed;
-        receipts.Seal(node.Name, file, OriginParent(node.Name)?.Files.GetValueOrDefault(node.Name));
+        receipts.Seal(node.Name, file, OriginParent(node.Name)?.Files.GetValueOrDefault(node.Name), node.EditBase);
         if (node.Writers.ContainsKey(file)) node.Writers[file] = false;
         node.Save = SaveState.Clean;
     }
@@ -1751,6 +1765,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         if (node.Writers.Count != 0 || node.Preview == null) return;
         Retire(node.Preview);
         node.Preview = node.Seed = null;
+        node.EditBase = null;
         if (!node.Linked) return;
         local.Remove(node.Name);
         if (node.OpenGeneration != generationId) RequestRefresh();

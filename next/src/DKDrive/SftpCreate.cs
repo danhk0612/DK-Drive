@@ -104,7 +104,8 @@ internal static class SftpCreate
         return PlainParents() && inspect() && PlainParents();
     }
 
-    internal enum Confirmation { Unverified, Changed, Confirmed, NameConflict, TemporaryOnly, TemporaryAndTarget }
+    internal enum Confirmation { Unverified, Changed, Confirmed, NameConflict, TemporaryOnly, TemporaryAndTarget,
+        BackupChanged, RestoreAvailable, Restored, OriginalPresent }
 
     // A read handle can still refer to an old file after another client replaces its name.
     // Each call to matches must reopen the path. This is an observation, not a lock.

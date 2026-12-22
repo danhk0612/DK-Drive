@@ -928,14 +928,14 @@ sealed class RecoveryDialog : Window
             {
                 ClientSize = new(ClientSize.Width, ClientSize.Height + 44);
                 MinimumSize = Size;
-                var send = Btn("새 파일 전송…");
+                var send = Btn("파일 전송…");
                 send.SetBounds(478, 305, 144, 34);
                 send.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-                var info = Caption("선택한 PC 저장본을 같은 서버 폴더에 새 파일로 보냅니다.");
+                var info = Caption("기본 동작은 같은 서버 폴더에 새 파일로 저장합니다.");
                 info.SetBounds(18, 305, 450, 34);
                 info.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
                 Controls.AddRange([info, send]);
-                hint.Text = defaultHint = "PC 사본을 저장하거나 서버에 새 파일로 전송하세요. 기존 파일은 유지됩니다.";
+                hint.Text = defaultHint = "PC 사본을 저장하거나 서버로 전송하세요. 기존 원본 교체는 별도로 확인합니다.";
                 bool Ready() => list.Enabled && copy.Enabled && !reviewExpired && HostKeyFailure == null &&
                     list.SelectedItem is RecoveryItem selected && CanSend(selected);
                 void RefreshSend() => send.Enabled = Ready();
@@ -1005,7 +1005,7 @@ sealed class RecoveryDialog : Window
                     using var dialog = new RequestDialog(requests, pending,
                         owner => RequestSecret(profile, "조회", owner),
                         () => AuthenticationRejected = true,
-                        error => HostKeyFailure = error, keyReview || HostKeyFailure != null);
+                        error => HostKeyFailure = error, keyReview || HostKeyFailure != null, !profile.ReadOnly);
                     dialog.ShowDialog(this);
                     if (pending.Count == 0)
                     {

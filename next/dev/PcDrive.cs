@@ -26,7 +26,7 @@ sealed partial class Mount
     internal bool HasLocalChanges => pc?.HasLocalChanges == true;
     internal string EditStatus => pc?.Status ?? "준비";
 
-    internal async Task StartPc(MountPlan plan, Profile profile, ProcessStartInfo command,
+    internal async Task StartPc(MountPlan plan, Profile profile, ProcessStartInfo command, string secret,
         List<RecoveryItem>? resume = null)
     {
         if (profile.Protocol != "SFTP" || command.ArgumentList.Count < 3 ||
@@ -40,7 +40,18 @@ sealed partial class Mount
         if (resume != null ? !PcDrive.CanResume(plan, profile, resume)
             : await Task.Run(() => PendingCache.HasPending(plan.WriteRoot(profile))))
             throw new IOException("PC 저장본을 먼저 확인하세요.");
-        pc = new PcDrive(plan, profile, command, ReportNetworkFailure) { ResumeItems = resume };
+        // Keep the trust file stable while rclone reads it. A later change cannot
+        // authorize a new host to supply evidence for an already open volume.
+        using var trust = profile.ReadOnly ? null : File.OpenRead(plan.KnownHosts);
+        using var reader = trust == null ? null : new StreamReader(trust);
+        var pin = reader == null ? null : ServerIdentity.ParseSaved(reader.ReadToEnd(), profile)
+            ?? throw new MountPlan.ReadHostKeyFailure(false);
+        pc = new PcDrive(plan, profile, command, ReportNetworkFailure)
+        {
+            ResumeItems = resume,
+            CaptureBase = pin == null ? null : (name, digest, token) =>
+                SftpEditBase.TryCapture(plan, profile, secret, pin, name, digest, token)
+        };
         await Start(command, profile.Drive);
     }
 }
@@ -86,6 +97,7 @@ sealed class PcDrive : IDisposable
     }
 
     internal List<RecoveryItem>? ResumeItems { get; init; }
+    internal Func<string, string, CancellationToken, SftpEditBase?>? CaptureBase { get; init; }
 
     internal static bool CanResume(MountPlan plan, Profile p, List<RecoveryItem> items)
     {
@@ -178,6 +190,7 @@ sealed class PcDrive : IDisposable
             ReportChanges = changes => notifications?.Enqueue(changes),
             ReportRename = (from, to) => notifications?.Renamed(from, to),
             ReadToken = CurrentReadToken,
+            CaptureBase = CaptureBase,
             FetchInSession = (name, size, token) => Read(token,
                 cancel => reader.FetchSmall(name, size, remote, control, controlToken, cancel))
         };
@@ -732,12 +745,33 @@ sealed class PcDrive : IDisposable
         protected override bool CopyVerified(FileStream input, FileStream output, string expected, long length) =>
             VerifyOutsideGate(() => base.CopyVerified(input, output, expected, length));
 
-        bool VerifyOutsideGate(Func<bool> verify)
+        internal Func<string, string, CancellationToken, SftpEditBase?>? CaptureBase { get; init; }
+
+        protected override SftpEditBase? CaptureOriginal(string name, string digest)
+        {
+            if (p.ReadOnly || CaptureBase == null) return null;
+            CancellationToken token;
+            try { token = ReadToken?.Invoke() ?? default; }
+            catch (IOException) { return null; }
+            var evidence = VerifyOutsideGate(() =>
+            {
+                try
+                {
+                    slots.Wait(token);
+                    try { return CaptureBase(name, digest, token); }
+                    finally { slots.Release(); }
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { return null; }
+            });
+            return token.IsCancellationRequested ? null : evidence;
+        }
+
+        T VerifyOutsideGate<T>(Func<T> verify)
         {
             opening++;
             copying++;
             Monitor.Exit(gate);
-            bool valid;
+            T valid;
             try { valid = verify(); }
             finally
             {
