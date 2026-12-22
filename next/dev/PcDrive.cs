@@ -995,7 +995,9 @@ sealed class PcDrive : IDisposable
                 // Match only the observed non-directory retry, not ordinary rename opens.
                 const uint retryOptions = 0x01200060;
                 const uint retryRights = 0x00130088;
-                if (((opts & openReparsePoint) != 0 && (access & deleteAndWrite) == deleteAndWrite) ||
+                // Delete-on-close bypasses CanDelete. Explorer would hide a file we retained.
+                if ((opts & FILE_DELETE_ON_CLOSE) != 0 ||
+                    ((opts & openReparsePoint) != 0 && (access & deleteAndWrite) == deleteAndWrite) ||
                     (opts == retryOptions && access == retryRights))
                 {
                     TraceOpen?.Invoke(raw, opts, access, STATUS_ACCESS_DENIED);
@@ -1042,7 +1044,8 @@ sealed class PcDrive : IDisposable
         {
             lock (gate)
             {
-                if (stopping || quitPending || (opts & FILE_DIRECTORY_FILE) != 0 || (access & 6) == 0)
+                if (stopping || quitPending || (opts & (FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE)) != 0 ||
+                    (access & 6) == 0)
                 { n = d = normal = null; info = default; return STATUS_ACCESS_DENIED; }
                 try { return base.Create(raw, opts, access, attrs, security, alloc, out n, out d, out info, out normal); }
                 finally { DrainReads(); }

@@ -603,8 +603,8 @@ sealed class RecoveryDialog : Window
             if (!Current()) return;
             string name = Path.GetFileName(item.Name);
 #if WINFSP_DEV
-            if (unconfirmed) name = Path.GetFileNameWithoutExtension(name) + " (미확인)" + Path.GetExtension(name);
-            if (historyView) name = Path.GetFileNameWithoutExtension(name) + " (이전 사본)" + Path.GetExtension(name);
+            string suffix = historyView ? " (이전 사본)" : unconfirmed ? " (미확인)" : item.PreviousEdit ? " (이전 저장본)" : "";
+            if (suffix.Length != 0) name = Path.GetFileNameWithoutExtension(name) + suffix + Path.GetExtension(name);
 #endif
             using var picker = new SaveFileDialog
             {

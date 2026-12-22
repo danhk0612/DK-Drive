@@ -123,12 +123,17 @@ static void CheckInterruptedSave(string mode)
             var replacement = File.ReadAllBytes(receipts.Record("draft.tmp"));
             const uint reparse = 0x00200000, deleteAndWrite = 0x10002;
             foreach (var (opts, access) in new[] { (reparse, deleteAndWrite), (reparse, deleteAndWrite | 0x100081u),
-                (0x01200060u, 0x0013008Au), (0x01200060u, 0x00130088u) })
+                (0x01200060u, 0x0013008Au), (0x01200060u, 0x00130088u),
+                (0x01001040u, 0x00010000u), (0x1000u, deleteAndWrite) })
             {
                 int status = fs.Open(path, opts, access, out var n, out var d, out _, out _);
                 Check(status == Fsp.FileSystemBase.STATUS_ACCESS_DENIED && n == null && d == null,
                     "unsafe open was not rejected before issuing a handle");
             }
+            Check(fs.Create(@"\discard.tmp", 0x1000, deleteAndWrite, 0, null, 0,
+                out var created, out var descriptor, out _, out _) == Fsp.FileSystemBase.STATUS_ACCESS_DENIED &&
+                created == null && descriptor == null && !File.Exists(Path.Combine(stage, "discard.tmp")),
+                "delete-on-close created a persistent file");
             Check(fs.Open(path, 0, 1, out var reopened, out var handle, out _, out _) == 0, "reopen after rejected swap");
             try { Check(((Stream)handle).ReadByte() == 77, "reopened wrong version"); }
             finally { fs.Close(reopened, handle); }
@@ -585,6 +590,12 @@ static async Task CheckOverlappingReads(bool obsolete)
     finally { temp.Delete(true); }
 }
 
+if (args is ["--vm-review"])
+{
+    try { ReviewChecks.Run(); }
+    catch (Exception e) { Console.Error.WriteLine(e); Environment.ExitCode = 1; }
+    return;
+}
 if (args.Length != 0 && args[0] == "--vm-replace")
 {
     Environment.ExitCode = ReplaceChecks.Run(args);
