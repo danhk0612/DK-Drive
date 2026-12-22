@@ -107,6 +107,129 @@ static class CacheChecks
         Console.WriteLine($"PASS batch {mode}");
     }
 
+    internal static void Reclaim()
+    {
+        const int mib = 1024 * 1024;
+        ReclaimRound(Enumerable.Repeat(4096, 64).ToArray(), 64 * 4096, true);
+        foreach (int request in new[] { 2, 5, 13 })
+            ReclaimRound([12 * mib, mib, 4 * mib, 2 * mib], request * mib, false);
+        CloseDuringRetry();
+    }
+
+    static void CloseDuringRetry()
+    {
+        using var store = new Store(1);
+        bool removed = false;
+        Action release = null;
+        var fs = new PcDrive.EditVolume(store.Area("stage"), store.Area("history"), null,
+            _ => removed ? [new Entry("new", false, 2 * Slot)] :
+                [new Entry("one", false, Size), new Entry("two", false, Size)],
+            (_, length, _) =>
+            {
+                var bytes = new byte[length];
+                string path = store.PathOf(++store.Fetches);
+                File.WriteAllBytes(path, bytes);
+                return new Downloaded(path, Convert.ToHexString(SHA256.HashData(bytes)));
+            }, new Profile { DirTime = 600 })
+        {
+            CacheLimit = 2 * Slot, ReportChanges = _ => { },
+            BeforeRetiredHash = () => Interlocked.Exchange(ref release, null)?.Invoke()
+        };
+        fs.LoadRoot();
+        Check(fs.Open(@"\one", 0, 1, out var node, out var held, out _, out _) == 0, "held open");
+        Check(fs.Open(@"\two", 0, 1, out var other, out var file, out _, out _) == 0, "second open");
+        fs.Close(other, file);
+        using (File.OpenRead(store.PathOf(1)))
+        using (File.OpenRead(store.PathOf(2)))
+        {
+            removed = true;
+            fs.RefreshListing();
+            byte[] sd = null;
+            Check(fs.GetSecurityByName(@"\new", out _, ref sd) == 0, "detach two locked copies");
+        }
+        release = () => fs.Close(node, held);
+        int status = fs.Open(@"\new", 0, 1, out var next, out var result, out _, out _);
+        release?.Invoke();
+        Check(release == null && status == 0 && store.Fetches == 3, $"close during retry {status:X}");
+        fs.Close(next, result);
+        fs.ReleaseReads();
+        Check(!Directory.EnumerateFiles(store.Area("reads")).Any(), "retry leftovers");
+        Console.WriteLine("PASS reclaim close during retry");
+    }
+
+    static void ReclaimRound(int[] sizes, int request, bool locked)
+    {
+        using var store = new Store(1);
+        var data = new byte[Math.Max(sizes.Max(), request)];
+        var attempts = new int[sizes.Length];
+        string reads = store.Area("reads");
+        Entry[] List(string dir) => dir switch
+        {
+            "" => [new Entry("old", true, 0), new Entry("new", true, 0)],
+            "old" => sizes.Select((s, i) => new Entry($"f{i}", false, s)).ToArray(),
+            _ => [new Entry("target", false, request)]
+        };
+        var fs = new PcDrive.EditVolume(store.Area("stage"), store.Area("history"), null, List,
+            (_, length, _) =>
+            {
+                string path = Path.Combine(reads, (++store.Fetches).ToString());
+                var bytes = data.AsSpan(0, (int)length);
+                File.WriteAllBytes(path, bytes);
+                return new Downloaded(path, Convert.ToHexString(SHA256.HashData(bytes)));
+            }, new Profile { DirTime = 600 })
+        {
+            CacheLimit = sizes.Sum(), ReportChanges = _ => { },
+            BeforeRemoveRead = path =>
+            {
+                int index = int.Parse(Path.GetFileName(path)) - 1;
+                if (index < attempts.Length) Interlocked.Increment(ref attempts[index]);
+            }
+        };
+        int Read(string path)
+        {
+            int status = fs.Open(path, 0, 1, out var n, out var d, out _, out _);
+            if (status == 0) fs.Close(n, d);
+            return status;
+        }
+        fs.LoadRoot();
+        for (int i = 0; i < sizes.Length; i++) Check(Read($@"\old\f{i}") == 0, "reclaim seed");
+        fs.RefreshListing();
+        if (locked)
+        {
+            var handles = new List<FileStream>();
+            try
+            {
+                for (int i = 1; i <= sizes.Length; i++) handles.Add(File.OpenRead(store.PathOf(i)));
+                for (int round = 1; round <= 2; round++)
+                {
+                    Array.Clear(attempts);
+                    long start = Stopwatch.GetTimestamp();
+                    Check(Read(@"\new\target") == Full && store.Fetches == sizes.Length, "locked copies uncharged");
+                    double elapsed = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                    Check(attempts.All(n => n == 1), "duplicate locked removal");
+                    Console.WriteLine($"locked round={round} attempts={attempts.Sum()} ms={elapsed:F2}");
+                }
+                for (int i = 0; i < handles.Count; i += 2) handles[i].Dispose();
+                Array.Clear(attempts);
+                fs.RefreshListing();
+                Check(Read(@"\new\target") == Full && store.Fetches == sizes.Length &&
+                    attempts.All(n => n == 1) && Directory.GetFiles(reads).Length == sizes.Length / 2,
+                    "partial unlock after refresh");
+            }
+            finally { foreach (var handle in handles) handle.Dispose(); }
+        }
+        Array.Clear(attempts);
+        long before = Stopwatch.GetTimestamp();
+        Check(Read(@"\new\target") == 0 && store.Fetches == sizes.Length + 1, "reclaim download");
+        double ms = Stopwatch.GetElapsedTime(before).TotalMilliseconds;
+        int freed = sizes.Where((_, i) => !File.Exists(store.PathOf(i + 1))).Sum();
+        Check(freed == request && attempts.All(n => n <= 1), "wrong reclaim size or repeated attempt");
+        if (locked) Check(attempts.Sum() == sizes.Length / 2, "unlocked copies not retried");
+        Console.WriteLine($"PASS reclaim request={request} freed={freed} attempts={attempts.Sum()} ms={ms:F2}");
+        fs.ReleaseReads();
+        Check(!Directory.EnumerateFiles(reads).Any(), "reclaim leftovers");
+    }
+
     internal static void Pressure()
     {
         foreach (string mode in new[] { "normal", "locked", "stop", "refresh" }) PressureRound(mode);

@@ -689,6 +689,7 @@ sealed class PcDrive : IDisposable
             cleaning = true;
             try
             {
+                if (needed != null) BeginReclaim();
                 while (!stopping && retired.Count >= MinBatch) RetireBatch(retired, RunCleanup);
                 while (!stopping && retired.TryDequeue(out var path)) Retire(path, outsideGate: true);
                 if (needed != null && needed()) ReclaimForDownload(size, copies, needed, RunCleanup);
@@ -758,7 +759,7 @@ sealed class PcDrive : IDisposable
                 DrainReads(size, copies, () => !stopping && needed());
                 if (stopping) throw new IOException("연결 종료 중");
                 if (!needed()) return null;
-                RequireSpace(size, copies);
+                RequireSpace(size, copies, retriesChecked: true);
                 CancellationTokenSource download;
                 CancellationToken refresh;
                 lock (downloadGate)

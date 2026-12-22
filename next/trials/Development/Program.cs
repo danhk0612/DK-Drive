@@ -688,6 +688,16 @@ if (args is ["--verify-batch"])
     CacheChecks.Batches();
     return;
 }
+if (args is ["--cache-cycles"])
+{
+    CacheCycleChecks.Run();
+    return;
+}
+if (args is ["--verify-reclaim"])
+{
+    CacheChecks.Reclaim();
+    return;
+}
 if (args is ["--verify-pressure"])
 {
     CacheChecks.Pressure();
