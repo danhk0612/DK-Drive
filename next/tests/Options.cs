@@ -3,6 +3,16 @@ using Xunit;
 
 public class Options
 {
+    static string? MountUrl(System.Diagnostics.ProcessStartInfo cmd)
+    {
+        // The runner can supply unrelated *_URL variables. Only inspect rclone's mount.
+        var key = Assert.Single(cmd.Environment.Keys, name =>
+            name.StartsWith("RCLONE_CONFIG_", StringComparison.OrdinalIgnoreCase) &&
+            name.EndsWith("_URL", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal($"RCLONE_CONFIG_{cmd.ArgumentList[1].Split(':')[0].ToUpperInvariant()}_URL", key);
+        return cmd.Environment[key];
+    }
+
     sealed class StopAfterFirstBlock(byte[] bytes, CancellationTokenSource stop) : MemoryStream(bytes)
     {
         public override int Read(byte[] buffer, int offset, int count)
@@ -874,7 +884,7 @@ public class Options
             Assert.Equal(p, saved);
             var plan = new MountPlan("unused.exe", root.FullName, "");
             var cmd = plan.Build(saved, "");
-            var url = Assert.Single(cmd.Environment, pair => pair.Key.EndsWith("_URL")).Value;
+            var url = MountUrl(cmd);
             Assert.Equal(new DavAddress("nas.example.com", 5006, true, expected), DavAddress.Parse(url!));
         }
         finally { root.Delete(true); }
@@ -931,7 +941,7 @@ public class Options
             Https = address.Https, Folder = address.Folder };
         var plan = new MountPlan("unavailable.exe", Path.GetTempPath(), "");
         var cmd = plan.Build(p, "");
-        var actual = Assert.Single(cmd.Environment, pair => pair.Key.EndsWith("_URL")).Value;
+        var actual = MountUrl(cmd);
         Assert.Equal(folder.TrimEnd('/') + "/", DavAddress.Parse(actual!)?.Folder);
     }
 
@@ -1244,7 +1254,7 @@ public class Options
         foreach (string host in new[] { "한글.example", "127.0.0.1", "[::1]", "::1" })
         {
             var cmd = plan.Build(p with { Host = host }, "");
-            var url = Assert.Single(cmd.Environment, pair => pair.Key.EndsWith("_URL")).Value;
+            var url = MountUrl(cmd);
             var parsed = Assert.IsType<DavAddress>(DavAddress.Parse(url!));
             Assert.Equal(5006, parsed.Port);
             Assert.Equal(new UriBuilder("https", host).Uri.IdnHost, parsed.Host);
