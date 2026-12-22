@@ -107,6 +107,142 @@ static class CacheChecks
         Console.WriteLine($"PASS batch {mode}");
     }
 
+    internal static void Pressure()
+    {
+        foreach (string mode in new[] { "normal", "locked", "stop", "refresh" }) PressureRound(mode);
+    }
+
+    static void PressureRound(string mode)
+    {
+        using var store = new Store(1);
+        const int count = 256, size = count * 4096;
+        var data = new byte[size];
+        var reads = store.Area("reads");
+        int passes = 0;
+        PcDrive.EditVolume fs = null;
+        Entry[] List(string dir) => dir switch
+        {
+            "" => [new Entry("old", true, 0), new Entry("new", true, 0)],
+            "old" => Enumerable.Range(0, count).Select(i => new Entry($"f{i}", false, 4096)).ToArray(),
+            _ => [new Entry("large", false, size)]
+        };
+        fs = new PcDrive.EditVolume(store.Area("stage"), store.Area("history"), null, List,
+            (_, length, _) =>
+            {
+                string path = Path.Combine(reads, (++store.Fetches).ToString());
+                var bytes = data.AsSpan(0, (int)length);
+                File.WriteAllBytes(path, bytes);
+                return new Downloaded(path, Convert.ToHexString(SHA256.HashData(bytes)));
+            }, new Profile { DirTime = 600 })
+        {
+            CacheLimit = size, ReportChanges = _ => { },
+            BeforeRetiredHash = () =>
+            {
+                if (++passes != 1) return;
+                if (mode == "stop") Check(fs.BeginStop(), "pressure stop");
+                if (mode == "refresh") fs.RefreshListing();
+            }
+        };
+        int Read(string path)
+        {
+            int status = fs.Open(path, 0, 1, out var n, out var d, out _, out _);
+            if (status == 0) fs.Close(n, d);
+            return status;
+        }
+        fs.LoadRoot();
+        for (int i = 0; i < count; i++) Check(Read($@"\old\f{i}") == 0, "pressure seed");
+        fs.RefreshListing();
+        long start = Stopwatch.GetTimestamp();
+        if (mode == "locked")
+        {
+            using var held = File.OpenRead(store.PathOf(1));
+            Check(Read(@"\new\large") == Full && store.Fetches == count && held.Length == 4096, "locked quota");
+        }
+        int result = Read(@"\new\large");
+        double ms = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        if (mode == "stop") Check(result < 0 && store.Fetches == count && passes == 1 &&
+            Directory.GetFiles(reads).Length == count / 2, "continued past stop");
+        else Check(result == 0 && store.Fetches == count + 1 && Directory.GetFiles(reads).Length == 1, "pressure retry");
+        if (mode == "normal") Check(passes == 2, "pressure not batched");
+        fs.ReleaseReads();
+        Check(!Directory.EnumerateFiles(reads).Any(), "pressure leftovers");
+        Console.WriteLine($"PASS pressure {mode} passes={passes} ms={ms:F2}");
+    }
+
+    internal static void Large()
+    {
+        LargeRound(32, 65536 * 2);
+        for (int i = 0; i < 3; i++)
+        {
+            LargeRound(256, 2 * 1024 * 1024);
+            LargeRound(0, 2 * 1024 * 1024);
+        }
+    }
+
+    static void LargeRound(int small, int size)
+    {
+        using var store = new Store(1);
+        const int big = 40;
+        int requests = small == 0 ? 0 : 32;
+        string reads = store.Area("reads");
+        byte[] data = new byte[size];
+        data[^1] = 71;
+        string largeHash = Convert.ToHexString(SHA256.HashData(data));
+        string tinyHash = Convert.ToHexString(SHA256.HashData(data.AsSpan(0, 4096)));
+        int count = 0;
+        long start = 0;
+        bool removed = false;
+        var waits = new List<double>(requests);
+        Entry[] List(string dir)
+        {
+            if (removed) return [];
+            if (dir == "") return [new Entry("old", true, 0), new Entry("new", true, 0)];
+            bool fresh = dir == "new";
+            return Enumerable.Range(0, fresh ? requests : small + big).Select(i =>
+                new Entry($"f{i}", false, (fresh ? i % 2 == 0 : i >= small) ? size : 4096)).ToArray();
+        }
+        var fs = new PcDrive.EditVolume(store.Area("stage"), store.Area("history"), null, List,
+            (_, length, _) =>
+            {
+                if (start != 0) waits.Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+                string path = Path.Combine(reads, (++count).ToString());
+                File.WriteAllBytes(path, data.AsSpan(0, (int)length));
+                return new Downloaded(path, length == size ? largeHash : tinyHash);
+            }, new Profile { DirTime = 600 }) { CacheLimit = small * 4096L + big * size, ReportChanges = _ => { } };
+        void Read(string name)
+        {
+            Check(fs.Open(name, 0, 1, out var n, out var d, out _, out _) == 0, "large open");
+            fs.Close(n, d);
+        }
+        fs.LoadRoot();
+        for (int i = 0; i < small + big; i++) Read($@"\old\f{i}");
+        fs.RefreshListing();
+        for (int i = 0; i < requests; i++)
+        {
+            start = Stopwatch.GetTimestamp();
+            Read($@"\new\f{i}");
+        }
+        var files = new DirectoryInfo(reads).GetFiles();
+        long used = files.Sum(f => f.Length);
+        Check(waits.Count == requests && used <= fs.CacheLimit && used > fs.CacheLimit - size, "large capacity");
+        int remaining = files.Count(f => f.Length == size);
+        if (size >= 1024 * 1024)
+            Check(remaining == big && files.Length == big + small && used == fs.CacheLimit, "wrong eviction size");
+        removed = true;
+        fs.RefreshListing();
+        byte[] sd = null;
+        long allocated = GC.GetTotalAllocatedBytes(true);
+        long cleanup = Stopwatch.GetTimestamp();
+        Check(fs.GetSecurityByName(@"\old", out _, ref sd) < 0, "large listing");
+        double elapsed = Stopwatch.GetElapsedTime(cleanup).TotalMilliseconds;
+        allocated = GC.GetTotalAllocatedBytes(true) - allocated;
+        Check(!Directory.EnumerateFiles(reads).Any(), "large leftovers");
+        fs.ReleaseReads();
+        string timing = requests == 0 ? "cleanup only" :
+            $"firstMs={waits[0]:F2} p95Ms={waits.Order().ElementAt(30):F2} maxMs={waits.Max():F2} totalMs={waits.Sum():F2}";
+        Console.WriteLine($"PASS size={size} {timing} remaining={remaining}/{files.Length} expireMs={elapsed:F2} allocated={allocated}");
+    }
+
     internal static void Bulk(bool mixed)
     {
         BulkRound(16, 16, mixed);

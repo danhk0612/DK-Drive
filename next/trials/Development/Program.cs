@@ -688,6 +688,16 @@ if (args is ["--verify-batch"])
     CacheChecks.Batches();
     return;
 }
+if (args is ["--verify-pressure"])
+{
+    CacheChecks.Pressure();
+    return;
+}
+if (args is ["--large-cache"])
+{
+    CacheChecks.Large();
+    return;
+}
 if (args is ["--bulk-cache"] or ["--mixed-cache"])
 {
     CacheChecks.Bulk(args[0] == "--mixed-cache");

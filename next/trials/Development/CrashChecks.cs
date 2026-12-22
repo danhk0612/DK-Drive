@@ -150,6 +150,30 @@ internal static class CrashChecks
                 Check(File.ReadAllBytes(last).SequenceEqual(original) && File.ReadAllBytes(edit).SequenceEqual(current)
                     && !PcDrive.CanResume(plan, profile, PendingCache.ForReview(plan.WriteRoot(profile), state)),
                     "export changed bytes or enabled resume");
+
+                // A stale inspection must fail even when the size and write time still match.
+                var stamp = File.GetLastWriteTimeUtc(path);
+                var changed = current.ToArray();
+                changed[changed.Length / 2] ^= 1;
+                File.WriteAllBytes(path, changed);
+                File.SetLastWriteTimeUtc(path, stamp);
+                string retry = Path.Combine(root.FullName, "retry.bin");
+                try
+                {
+                    await inspected.ExportStage(plan, profile, retry, default);
+                    throw new InvalidOperationException("stale inspection accepted");
+                }
+                catch (RecoveryChanged) { }
+                Check(!File.Exists(retry) && File.GetLastWriteTimeUtc(path) == stamp &&
+                    File.ReadAllBytes(path).SequenceEqual(changed) && File.ReadAllBytes(edit).SequenceEqual(current) &&
+                    File.ReadAllBytes(snapshots.Single()).SequenceEqual(original) &&
+                    File.ReadAllBytes(previous).SequenceEqual(proof), "stale export changed recovery data");
+                var reviewed = PendingCache.ForReview(plan.WriteRoot(profile), state);
+                Check(!PcDrive.CanResume(plan, profile, reviewed) &&
+                    reviewed.Single(i => i.PreviousEdit).PathOnDisk == snapshots.Single(), "lost previous edit");
+                var fresh = await reviewed.Single(i => i.UnconfirmedStage(plan, profile)).InspectStage(plan, profile, default);
+                await fresh.ExportStage(plan, profile, retry, default);
+                Check(File.ReadAllBytes(retry).SequenceEqual(changed), "reinspection exported stale bytes");
             }
             Console.WriteLine($"PASS crash {phase} resume={confirmed}");
         }

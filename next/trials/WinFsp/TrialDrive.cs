@@ -64,6 +64,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     readonly Dictionary<string, Node> nodes = new(StringComparer.OrdinalIgnoreCase);
     internal int NodeCount => nodes.Count;
     readonly Dictionary<string, Downloaded> reads = new(StringComparer.OrdinalIgnoreCase);
+    readonly string cacheRoot = Parent(stage);
     // Retain immutable remote bytes for this listing generation only. Open
     // descriptors keep their own reference across a refresh or replacement.
     readonly Dictionary<string, byte[]> small = new(StringComparer.OrdinalIgnoreCase);
@@ -212,7 +213,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     {
         try
         {
-            RecoveryItem.CheckWorkPath(Parent(stage), path);
+            RecoveryItem.CheckWorkPath(cacheRoot, path);
             using var file = new FileInfo(path).Create(FileMode.Open,
                 FileSystemRights.Read | FileSystemRights.Delete, retry ? FileShare.None : FileShare.Read,
                 1, FileOptions.SequentialScan, null);
@@ -235,8 +236,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     protected void RetireBatch(Queue<string> pending, Action<Action> run)
     {
         int count = Math.Min(MaxBatch, pending.Count);
-        var jobs = new (string Path, Allocation Copy, FileId? Id, string Hash, bool Retry)[count];
-        var results = new Removal[count];
+        var jobs = new (string Path, Allocation Copy, bool Retry, Removal Result)[count];
         int usedJobs = 0;
         for (int i = 0; i < count; i++)
         {
@@ -246,7 +246,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                 if (CacheLimit == long.MaxValue) Retire(path);
                 continue;
             }
-            jobs[usedJobs++] = (path, copy, copy.ReadId, copy.ReadHash, copy.RetryDelete);
+            jobs[usedJobs++] = (path, copy, copy.RetryDelete, Removal.Retry);
             copy.RetryDelete = false;
         }
         if (usedJobs == 0) return;
@@ -254,8 +254,9 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         {
             run(() => Parallel.For(0, usedJobs, new ParallelOptions { MaxDegreeOfParallelism = 4 }, i =>
             {
-                var job = jobs[i];
-                results[i] = RemoveFile(job.Path, job.Id, job.Hash, job.Retry, false);
+                ref var job = ref jobs[i];
+                // Identity and hash are fixed when the allocation is tracked.
+                job.Result = RemoveFile(job.Path, job.Copy.ReadId, job.Copy.ReadHash, job.Retry, false);
             }));
         }
         finally
@@ -263,10 +264,10 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             // A reader may have closed while the gate was released.
             for (int i = 0; i < usedJobs; i++)
             {
-                var (path, copy, _, _, _) = jobs[i];
+                var (path, copy, _, result) = jobs[i];
                 if (allocations.GetValueOrDefault(path) != copy) continue;
-                copy.RetryDelete = results[i] == Removal.Retry;
-                if (results[i] != Removal.Removed) continue;
+                copy.RetryDelete = result == Removal.Retry;
+                if (result != Removal.Removed) continue;
                 copy.Deleted = true;
                 if (copy.Handles == 0) ForgetCopy(path);
             }
@@ -311,7 +312,24 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     }
     // Build once on pressure, not once per replacement. A listing refresh
     // can run while a detached copy is being hashed and invalidate this queue.
-    Queue<KeyValuePair<string, Downloaded>> expired;
+    const long LargeRead = 1024 * 1024;
+    sealed class Candidates
+    {
+        public readonly Queue<KeyValuePair<string, Downloaded>> Small = new();
+        public readonly Queue<KeyValuePair<string, Downloaded>> Large = new();
+    }
+    Candidates expired;
+
+    Candidates FindExpired()
+    {
+        var result = new Candidates();
+        foreach (var item in reads)
+        {
+            if (ListedParent(item.Key) || !allocations.TryGetValue(item.Value.Path, out var copy)) continue;
+            (copy.Bytes >= LargeRead ? result.Large : result.Small).Enqueue(item);
+        }
+        return result;
+    }
     bool ListedParent(string name) =>
         loaded.GetAlternateLookup<ReadOnlySpan<char>>().Contains(Path.GetDirectoryName(name.AsSpan()));
 
@@ -319,39 +337,69 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     {
         TrimSparse(reads);
         TrimSparse(allocations);
-        if (reads.Count == 0 || expired?.Count / 2 > reads.Count) expired = null;
-        else if (expired is { Capacity: >= 4096 } && expired.Count <= expired.Capacity / 4) expired.TrimExcess();
+        if (expired == null) return;
+        if (reads.Count == 0 || (expired.Small.Count + expired.Large.Count) / 2 > reads.Count) expired = null;
+        else
+        {
+            Trim(expired.Small);
+            Trim(expired.Large);
+        }
+        static void Trim(Queue<KeyValuePair<string, Downloaded>> queue)
+        {
+            if (queue.Capacity >= 4096 && queue.Count <= queue.Capacity / 4) queue.TrimExcess();
+        }
     }
 
     // Called only at a restartable download boundary. Never yield inside
     // Fits, which also runs in the middle of edits and directory traversal.
-    protected void ReclaimForDownload(long size, int copies)
+    protected void ReclaimForDownload(long size, int copies, Func<bool> currentRequest, Action<Action> run)
     {
         if (size < 0 || size > long.MaxValue - 4095) return;
         long charge = Charge(size);
         bool Needed() => charge <= (CacheLimit - used) / copies &&
             temporary > CacheLimit - used - charge * copies;
         if (!Needed()) return;
-        var candidates = expired ??= new(reads.Where(p => !ListedParent(p.Key)));
-        int remaining = candidates.Count;
-        while (remaining-- > 0 && Needed() && expired == candidates && candidates.TryDequeue(out var item))
+        var candidates = expired ??= FindExpired();
+        int small = candidates.Small.Count, large = candidates.Large.Count;
+        Queue<string> batch = null;
+        while ((small > 0 || large > 0) && Needed() && expired == candidates && currentRequest())
         {
-            var (name, copy) = item;
-            if (ListedParent(name) || local.Contains(name) ||
-                !ReferenceEquals(reads.GetValueOrDefault(name), copy) ||
-                !allocations.TryGetValue(copy.Path, out var allocation)) continue;
-            if (allocation.Handles != 0)
+            // Avoid hashing hundreds of tiny files for a large shortfall.
+            // Re-evaluate after every batch and visit held copies only once.
+            long deficit = temporary - (CacheLimit - used - charge * copies);
+            bool useLarge = small == 0 || (large > 0 && deficit >= LargeRead);
+            var queue = useLarge ? candidates.Large : candidates.Small;
+            ref int remaining = ref (useLarge ? ref large : ref small);
+            bool group = remaining > 1 && deficit >= MinBatch * 4096L;
+            while (remaining > 0 && deficit > 0)
             {
-                candidates.Enqueue(item);
-                continue;
+                remaining--;
+                var item = queue.Dequeue();
+                var (name, copy) = item;
+                if (ListedParent(name) || local.Contains(name) ||
+                    !ReferenceEquals(reads.GetValueOrDefault(name), copy) ||
+                    !allocations.TryGetValue(copy.Path, out var allocation)) continue;
+                if (allocation.Handles != 0)
+                {
+                    queue.Enqueue(item);
+                    continue;
+                }
+                reads.Remove(name);
+                if (!group || allocation.ReadHash == null || (batch is not { Count: > 0 } && allocation.Bytes >= deficit))
+                {
+                    Retire(copy.Path, outsideGate: true);
+                    break;
+                }
+                (batch ??= new()).Enqueue(copy.Path);
+                deficit -= allocation.Bytes;
+                if (batch.Count == MaxBatch) break;
             }
-            reads.Remove(name);
-            Retire(copy.Path, outsideGate: true);
+            if (batch is { Count: > 0 }) RetireBatch(batch, run);
         }
-        if (expired != candidates || !Needed()) return;
+        if (expired != candidates || !Needed() || !currentRequest()) return;
         foreach (var (path, copy) in allocations.Where(p => p.Value.RetryDelete).ToArray())
         {
-            if (expired != candidates || !Needed()) return;
+            if (expired != candidates || !Needed() || !currentRequest()) return;
             if (copy.Handles == 0 && copy.RetryDelete && allocations.GetValueOrDefault(path) == copy)
                 Retire(path, outsideGate: true);
         }
@@ -1142,7 +1190,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         copy.Handles++;
         try
         {
-            RecoveryItem.CheckWorkPath(Parent(stage), path);
+            RecoveryItem.CheckWorkPath(cacheRoot, path);
             input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
                 1, FileOptions.None);
             if (copy.ReadId == null || Identity(input.SafeFileHandle) != copy.ReadId ||
@@ -1171,8 +1219,12 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         }
     }
 
-    static bool MatchesRead(FileStream input, string expected) =>
-        Convert.ToHexString(input.Length <= 4096 ? SHA256.HashData(input) : RecoveryItem.BufferedHash(input)) == expected;
+    static bool MatchesRead(FileStream input, string expected)
+    {
+        Span<char> hex = stackalloc char[64];
+        var digest = input.Length <= 4096 ? SHA256.HashData(input) : RecoveryItem.BufferedHash(input);
+        return Convert.TryToHexString(digest, hex, out int length) && hex[..length].SequenceEqual(expected);
+    }
 
     protected virtual bool VerifyRead(FileStream input, string expected) => MatchesRead(input, expected);
 

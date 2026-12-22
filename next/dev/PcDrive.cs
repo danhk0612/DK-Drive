@@ -683,7 +683,7 @@ sealed class PcDrive : IDisposable
         // Listing updates detach reads under gate. Only hash them once the
         // callback has finished mutating the listing. Charges stay live until
         // deletion succeeds and the last handle has closed.
-        void DrainReads(long size = -1, int copies = 1)
+        void DrainReads(long size = -1, int copies = 1, Func<bool>? needed = null)
         {
             if (cleaning || (retired.Count == 0 && size < 0)) return;
             cleaning = true;
@@ -691,7 +691,7 @@ sealed class PcDrive : IDisposable
             {
                 while (!stopping && retired.Count >= MinBatch) RetireBatch(retired, RunCleanup);
                 while (!stopping && retired.TryDequeue(out var path)) Retire(path, outsideGate: true);
-                if (!stopping && size >= 0) ReclaimForDownload(size, copies);
+                if (needed != null && needed()) ReclaimForDownload(size, copies, needed, RunCleanup);
                 TrimReadTables();
                 if (retired.Capacity >= 4096 && retired.Count <= retired.Capacity / 4) retired.TrimExcess();
             }
@@ -755,7 +755,7 @@ sealed class PcDrive : IDisposable
                 while ((downloading || cleaning) && !stopping) Monitor.Wait(gate);
                 if (stopping) throw new IOException("연결 종료 중");
                 if (!needed()) return null;
-                DrainReads(size, copies);
+                DrainReads(size, copies, () => !stopping && needed());
                 if (stopping) throw new IOException("연결 종료 중");
                 if (!needed()) return null;
                 RequireSpace(size, copies);
