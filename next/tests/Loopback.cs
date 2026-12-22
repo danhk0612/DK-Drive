@@ -1135,7 +1135,12 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     [LocalFact]
-    public async Task SftpListing()
+    public Task SftpListing() => CheckSftpListing(mounted: false);
+
+    [LocalFact]
+    public Task MountedSftpListing() => CheckSftpListing(mounted: true);
+
+    async Task CheckSftpListing(bool mounted)
     {
         var exe = Environment.GetEnvironmentVariable("DK_TEST_RCLONE")!;
         var temp = Directory.CreateTempSubdirectory("dk-list-");
@@ -1151,6 +1156,8 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
             var folder = temp.CreateSubdirectory("files");
             var expected = Enumerable.Range(0, 1000).Select(i => $"문서 {i}.txt").ToHashSet();
             foreach (var name in expected) File.WriteAllText(Path.Combine(folder.FullName, name), name);
+            if (mounted) p = p with { Drive = Enumerable.Range('D', 23).Reverse().Select(n => (char)n + ":")
+                .Except(Environment.GetLogicalDrives().Select(s => s[..2])).First() };
             var plan = new MountPlan(exe, temp.FullName, At("known_hosts"));
             File.WriteAllText(plan.KnownHosts, $"[127.0.0.1]:{p.Port} " + Key(At("host")) + "\n");
             File.WriteAllText(At("authorized"), "");
@@ -1158,6 +1165,39 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
                 "--key", At("host"), "--authorized-keys", At("authorized"));
             await Task.Delay(500);
             var cmd = await plan.Prepare(p, secret);
+            if (mounted)
+            {
+                Assert.Contains("--read-only", cmd.ArgumentList);
+                Assert.False(ProfileStore.Occupied(p, []));
+                using var drive = new Mount();
+                await drive.Start(cmd, p.Drive);
+                try
+                {
+                    void CheckListing()
+                    {
+                        var names = Directory.GetFiles(p.Drive + @"\").Select(Path.GetFileName).ToArray();
+                        Assert.Equal(expected.Count, names.Length);
+                        Assert.True(expected.SetEquals(names!));
+                    }
+                    CheckListing();
+                    CheckListing();
+                    const string renamed = "바뀐 이름.txt";
+                    File.Move(At("files/문서 0.txt"), At("files/" + renamed));
+                    File.Delete(At("files/문서 1.txt"));
+                    File.WriteAllText(At("files/신규.txt"), "new");
+                    expected.Remove("문서 0.txt");
+                    expected.Remove("문서 1.txt");
+                    expected.Add(renamed);
+                    expected.Add("신규.txt");
+                    Assert.True(await drive.RefreshDirectories());
+                    CheckListing();
+                    Assert.Equal("문서 0.txt", File.ReadAllText(Path.Combine(p.Drive + @"\", renamed)));
+                    Assert.Equal("new", File.ReadAllText(Path.Combine(p.Drive + @"\", "신규.txt")));
+                }
+                finally { await drive.Stop(); }
+                Assert.False(drive.Running);
+                return;
+            }
             // Use the same SFTP backend and VFS via local PROPFIND, without WinFsp.
             int port = FreePort(), control = FreePort();
             while (port == control) control = FreePort();
@@ -1658,6 +1698,76 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
         finally
         {
             if (started && !child.HasExited) { child.Kill(); await child.WaitForExitAsync(); }
+            root.Delete(true);
+        }
+    }
+
+    [LocalFact]
+    public async Task InterruptedSftpDownloadRequiresFreshCopy()
+    {
+        var root = Directory.CreateTempSubdirectory("dk-interrupt-");
+        string At(string file) => Path.Combine(root.FullName, file);
+        var exe = Environment.GetEnvironmentVariable("DK_TEST_RCLONE")!;
+        var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(20));
+        var p = new Profile { Host = "127.0.0.1", Port = FreePort(), User = "test", Protocol = "SFTP",
+            Drive = Directory.CreateDirectory(At("view")).FullName, Timeout = 5, Bandwidth = 2 };
+        var plan = new MountPlan(exe, root.CreateSubdirectory("app").FullName, At("known_hosts"));
+        var folder = root.CreateSubdirectory("server").FullName;
+        Process Start() => Server(exe, folder, "sftp", p.Port, secret, "--dir-cache-time", "0s",
+            "--key", At("host"), "--authorized-keys", At("authorized"));
+        Process? server = null;
+        try
+        {
+            File.WriteAllText(plan.KnownHosts, $"[127.0.0.1]:{p.Port} " + Key(At("host")) + "\n");
+            File.WriteAllText(At("authorized"), "");
+            var source = Path.Combine(p.Drive, "중단.bin");
+            var remote = Path.Combine(folder, "중단.bin");
+            File.WriteAllText(source, "cached");
+            var bytes = RandomNumberGenerator.GetBytes(8 * 1024 * 1024);
+            File.WriteAllBytes(remote, bytes);
+            server = Start();
+            await Task.Delay(500);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            var download = plan.CreateWorkCopy(p, secret, source, timeout.Token, () => Task.FromResult(true));
+            long received = 0;
+            while (!download.IsCompleted)
+            {
+                var partial = new DirectoryInfo(plan.Root).GetFiles("*.partial").SingleOrDefault();
+                // Directory enumeration can report a stale size while the writer holds the file open.
+                partial?.Refresh();
+                if (partial is { Exists: true, Length: >= 256 * 1024 } && partial.Length < bytes.Length)
+                {
+                    received = partial.Length;
+                    server.Kill();
+                    break;
+                }
+                await Task.Delay(25);
+            }
+            await Assert.ThrowsAsync<IOException>(() => download);
+            Assert.InRange(received, 256 * 1024, bytes.Length - 1);
+            await server.WaitForExitAsync(timeout.Token);
+            Assert.Empty(plan.WorkCopies(p));
+            Assert.Empty(Directory.GetFiles(plan.Root, "*.partial"));
+            Assert.False(PendingCache.HasPending(plan.WriteRoot(p)));
+            Assert.Equal("cached", File.ReadAllText(source));
+            Assert.Equal(bytes, File.ReadAllBytes(remote));
+
+            // Keep the length and change the prefix already received before reconnecting.
+            bytes[0] ^= 1;
+            File.WriteAllBytes(remote, bytes);
+            server.Dispose();
+            server = null;
+            server = Start();
+            await Task.Delay(500);
+            var copy = await plan.CreateWorkCopy(p, secret, source, timeout.Token, () => Task.FromResult(true));
+            Assert.Equal(bytes, File.ReadAllBytes(copy.PathOnDisk));
+            Assert.Single(plan.WorkCopies(p));
+            Assert.Empty(Directory.GetFiles(plan.Root, "*.partial"));
+        }
+        finally
+        {
+            if (server is { HasExited: false }) { server.Kill(); await server.WaitForExitAsync(); }
+            server?.Dispose();
             root.Delete(true);
         }
     }
