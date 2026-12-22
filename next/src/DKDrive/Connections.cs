@@ -636,6 +636,7 @@ sealed partial class MainWindow
             List<RecoveryItem>? resume = null;
 #endif
             bool requestedReview = review.Contains(p.Id);
+            RecoveryItem? retryItem = null;
             while (true)
             {
                 var pending = automatic ? null : await Task.Run(() => PendingCache.ForReview(writeRoot, plan.CachePath(p)));
@@ -664,7 +665,7 @@ sealed partial class MainWindow
                 }
                 if (!Visible || WindowState == FormWindowState.Minimized) return;
                 using var recovery = new RecoveryDialog(askAgain ? p with { Secret = "", Obscured = "" } : p, store.RecoveryRoot, pending, plan with { KnownHosts = ServerIdentity.TrustFile(plan.Root, p) }, askAgain ? null : supplied,
-                    keyReview: pendingHostKeys.Contains(p.Id));
+                    keyReview: pendingHostKeys.Contains(p.Id), retryItem: retryItem);
                 var decision = recovery.ShowDialog(this);
                 if (recovery.HostKeyFailure is { } failure)
                 {
@@ -687,6 +688,7 @@ sealed partial class MainWindow
 #endif
                 if (decision == DialogResult.OK) break;
                 if (decision != DialogResult.Retry) return;
+                retryItem = recovery.SelectedRecovery;
             }
             // Local recovery remains available even if the saved endpoint needs repair.
             MountPlan.ValidateEndpoint(p);
@@ -1011,6 +1013,7 @@ sealed partial class MainWindow
             using var scan = new CancellationTokenSource();
             reviewScan = scan;
             var registered = profiles.ToArray();
+            RecoveryItem? retryItem = null;
             var plan = MountPlan.Default with { Root = store.Root };
             try
             {
@@ -1030,8 +1033,9 @@ sealed partial class MainWindow
                         return;
                     }
                     using var recovery = new RecoveryDialog(null, store.RecoveryRoot, items, MountPlan.Default, null,
-                        incompleteArchive: incomplete);
+                        incompleteArchive: incomplete, retryItem: retryItem);
                     if (recovery.ShowDialog(dialog) != DialogResult.Retry) return;
+                    retryItem = recovery.SelectedRecovery;
                 }
             }
             catch (OperationCanceledException) when (scan.IsCancellationRequested) { }

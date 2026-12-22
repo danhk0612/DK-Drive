@@ -590,9 +590,9 @@ static async Task CheckOverlappingReads(bool obsolete)
     finally { temp.Delete(true); }
 }
 
-if (args is ["--vm-review"])
+if (args is ["--vm-review" or "--vm-review-list"])
 {
-    try { ReviewChecks.Run(); }
+    try { ReviewChecks.Run(args[0] == "--vm-review-list"); }
     catch (Exception e) { Console.Error.WriteLine(e); Environment.ExitCode = 1; }
     return;
 }

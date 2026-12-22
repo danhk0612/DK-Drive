@@ -16,8 +16,6 @@ class Window : Form
     protected readonly ToolTip Tips = new();
     public Window()
     {
-        AutoScaleDimensions = new SizeF(96, 96);
-        AutoScaleMode = AutoScaleMode.Dpi;
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Segoe UI", 11);
         BackColor = Gray(38);
@@ -28,6 +26,25 @@ class Window : Form
         using var icon = Icon.FromHandle(handle);
         Icon = (Icon)icon.Clone();
         DestroyIcon(handle);
+    }
+
+    protected override void OnLoad(EventArgs e)
+    {
+        // Apply the design DPI after derived windows have added their controls.
+        // Scaling an empty base window consumes the initial DPI change too early.
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        base.OnLoad(e);
+        if (DeviceDpi != 96 && StartPosition is FormStartPosition.CenterScreen or FormStartPosition.CenterParent)
+        {
+            // The initial position was computed using the unscaled window.
+            var work = Screen.FromControl(this).WorkingArea;
+            var area = StartPosition == FormStartPosition.CenterParent && Owner != null ? Owner.Bounds : work;
+            int x = area.Left + (area.Width - Width) / 2;
+            int y = area.Top + (area.Height - Height) / 2;
+            Location = new(Math.Clamp(x, work.Left, Math.Max(work.Left, work.Right - Width)),
+                Math.Clamp(y, work.Top, Math.Max(work.Top, work.Bottom - Height)));
+        }
     }
 
     protected override void OnHandleCreated(EventArgs e)

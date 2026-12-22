@@ -171,7 +171,9 @@ sealed class Editor : Window
         protocol.AccessibleName = "프로토콜";
         static Panel ChoiceCell(params ComboBox[] choices)
         {
-            var cell = new Panel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+            // Only one choice is visible. Measuring both during DPI scaling doubles the row height.
+            var cell = new Panel { Height = choices[0].PreferredHeight };
+            choices[0].SizeChanged += (_, _) => cell.Height = choices[0].Height;
             foreach (var choice in choices)
             {
                 choice.Dock = DockStyle.Top;
@@ -499,6 +501,8 @@ sealed class Editor : Window
             bool s = Sftp(), k = Key(), insecure = !s && scheme.Text == "HTTP";
             ShowStartupState();
 #if WINFSP_DEV
+            modeRow.ColumnStyles[0].Width = Math.Max(Px(114),
+                TextRenderer.MeasureText(modeRow.Controls[0].Text, modeRow.Font).Width + Px(2));
             timing.Text = expanded && s
                 ? existing == null ? "※ 읽기 전용 연결에만 적용" : "※ 읽기 전용 한정 · 다음 연결부터 적용"
                 : existing == null ? "" : "변경 사항은 다음 연결부터 적용됩니다.";

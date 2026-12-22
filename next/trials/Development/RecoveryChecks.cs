@@ -13,10 +13,26 @@ internal static class RecoveryChecks
 
     public static void Run()
     {
+        RetrySelection();
         Diagnostics();
         Startup();
         Schedules();
         Release();
+    }
+
+    static void RetrySelection()
+    {
+        var original = new RecoveryItem(@"C:\archive\one\same.txt", "same.txt", true, "saved")
+            { RecoveryBase = @"C:\archive", PendingGroup = "복구본 1" };
+        var moved = original with { PendingGroup = "복구본 2" };
+        var other = original with { PathOnDisk = @"C:\archive\two\same.txt" };
+        Check(RecoveryDialog.RetryIndex([other, moved], original) == 1, "rescan lost the selected copy");
+        Check(RecoveryDialog.RetryIndex([other], original) == -1 &&
+            RecoveryDialog.RetryIndex([original, moved], original) == -1 &&
+            RecoveryDialog.RetryIndex([original with { PreviousEdit = true }], original) == -1 &&
+            RecoveryDialog.RetryIndex([original with { Complete = false }], original) == -1,
+            "ambiguous or changed recovery selection");
+        Console.WriteLine("PASS retry matches one source, independent of its displayed number");
     }
 
     static void Diagnostics()

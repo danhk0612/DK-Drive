@@ -2,6 +2,7 @@ using DKDrive;
 using Fsp;
 using Microsoft.Win32;
 using System.Net.NetworkInformation;
+using System.Security.Cryptography;
 
 // Interactive guest-only trial. Drive the shell before opening the real recovery dialog.
 internal static class ReviewChecks
@@ -11,7 +12,7 @@ internal static class ReviewChecks
         if (!ok) throw new InvalidOperationException(step);
     }
 
-    public static void Run()
+    public static void Run(bool listOnly)
     {
         Check(Environment.GetEnvironmentVariable("DK_VM_REVIEW") == "isolated", "isolation flag required");
         Check(Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\BIOS", "SystemManufacturer", null)
@@ -26,6 +27,11 @@ internal static class ReviewChecks
         Console.WriteLine(root);
         string folder = Directory.CreateDirectory(Path.Combine(root, "exports")).FullName;
         var plan = new MountPlan("", Path.Combine(root, "data"), "");
+        if (listOnly)
+        {
+            ReviewList(root, folder, plan);
+            return;
+        }
         var occupied = Environment.GetLogicalDrives();
         var p = new Profile
         {
@@ -113,5 +119,66 @@ internal static class ReviewChecks
             Check(File.ReadAllBytes(Path.Combine(folder, file)).SequenceEqual(System.Text.Encoding.UTF8.GetBytes(expected)),
                 "wrong export " + file);
         Console.WriteLine("PASS four recovery exports, resume still blocked");
+    }
+
+    static void ReviewList(string root, string folder, MountPlan plan)
+    {
+        string archive = Path.Combine(root, "archive");
+        string profile = Path.Combine(archive, Guid.NewGuid().ToString("N"));
+        string name = "공통_" + string.Concat(Enumerable.Repeat("가나다라마바사_", 13)) + "끝.txt";
+        byte[] Content(int n) => System.Text.Encoding.UTF8.GetBytes($"copy-{n:D4}");
+        string Add(int n)
+        {
+            byte[] data = Content(n);
+            string version = Path.Combine(profile, n.ToString("X64"), Convert.ToHexString(SHA256.HashData(data)));
+            Directory.CreateDirectory(version);
+            string path = Path.Combine(version, name);
+            File.WriteAllBytes(path, data);
+            return path;
+        }
+        const int count = 1000;
+        for (int i = 1; i < count; i++) Add(i);
+        string target = Add(count);
+        Console.WriteLine($"path length={target.Length}");
+        Exception failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+                Application.EnableVisualStyles();
+                RecoveryItem retry = null;
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    if (pass == 1) Add(0);
+                    using var held = pass == 0 ? File.Open(target, FileMode.Open, FileAccess.Read, FileShare.None) : null;
+                    List<RecoveryItem> items = [];
+                    RecoveryItem.AppendSavedCopies(archive, [], items);
+                    Check(items.Count == count + pass && items[^1].PathOnDisk == target, "archive order");
+                    var timer = System.Diagnostics.Stopwatch.StartNew();
+                    using var dialog = new RecoveryDialog(null, archive, items, plan, null, retryItem: retry);
+                    var list = dialog.Controls.OfType<ComboBox>().Single();
+                    int initial = -1;
+                    dialog.Shown += (_, _) =>
+                    {
+                        initial = list.SelectedIndex;
+                        Console.WriteLine($"READY dpi={dialog.DeviceDpi} rows={items.Count} " +
+                            $"index={initial} ms={timer.ElapsedMilliseconds}");
+                    };
+                    var decision = dialog.ShowDialog();
+                    Check(initial == (pass == 0 ? 0 : count), "initial selection after rescan");
+                    retry = dialog.SelectedRecovery;
+                    Check(ReferenceEquals(retry, items[^1]), "wrong selection");
+                    Check(decision == (pass == 0 ? DialogResult.Retry : DialogResult.Cancel), "unexpected action");
+                }
+            }
+            catch (Exception e) { failure = e; }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        if (failure != null) throw new InvalidOperationException("list trial", failure);
+        Check(File.ReadAllBytes(Path.Combine(folder, "target.txt")).SequenceEqual(Content(count)), "wrong export");
+        Console.WriteLine("PASS retry and export");
     }
 }

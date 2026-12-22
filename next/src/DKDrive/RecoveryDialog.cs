@@ -52,9 +52,34 @@ sealed class RecoveryDialog : Window
         _ => "서버 파일을 확인할 수 없습니다. 전송을 보류합니다."
     };
 
+    sealed class RecoveryList : ComboBox
+    {
+        public void RefreshLabels() => RefreshItems();
+    }
+
+    internal RecoveryItem? SelectedRecovery { get; private set; }
+
+    // List positions, group numbers and shortened labels can all change on a rescan.
+    // Only restore the selection. Always verify the newly scanned object.
+    internal static int RetryIndex(List<RecoveryItem> items, RecoveryItem previous)
+    {
+        int found = -1;
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (item.PathOnDisk != previous.PathOnDisk || item.Name != previous.Name ||
+                item.RemovedProfileId != previous.RemovedProfileId || item.PreviousEdit != previous.PreviousEdit ||
+                item.Complete != previous.Complete || item.WorkBase != previous.WorkBase ||
+                item.CacheBase != previous.CacheBase || item.RecoveryBase != previous.RecoveryBase) continue;
+            if (found >= 0) return -1;
+            found = i;
+        }
+        return found;
+    }
+
     public RecoveryDialog(Profile? profile, string recoveryRoot, List<RecoveryItem> items, MountPlan plan, string? supplied,
         bool? workOnline = null, string? selectedWork = null, Func<bool>? rejected = null, bool keyReview = false,
-        bool incompleteArchive = false)
+        bool incompleteArchive = false, RecoveryItem? retryItem = null)
     {
         Text = profile == null ? "DK-Drive · PC 저장본 복구" : $"DK-Drive · 복구 확인 · {profile.Drive} {profile.Name}";
         bool working = workOnline != null;
@@ -84,7 +109,7 @@ sealed class RecoveryDialog : Window
         if (working) hint.Text = "‘위치 열기’로 PC 파일을 편집한 뒤 서버 파일과 내용이 같은지 비교하세요.";
         string defaultHint = hint.Text;
         hint.SetBounds(18, 40, 604, 28);
-        var list = new ComboBox
+        var list = new RecoveryList
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
             DisplayMember = nameof(RecoveryItem.DisplayName),
@@ -98,6 +123,8 @@ sealed class RecoveryDialog : Window
         // Keep the original object bound. Different folders can collapse to the same visible suffix.
         var numbers = new Dictionary<RecoveryItem, int>(ReferenceEqualityComparer.Instance);
         for (int i = 0; i < items.Count; i++) numbers[items[i]] = i + 1;
+        // Retain one layout for repeated long archive names, independent of the list size.
+        (string Name, int Space, Font Font, string Label)? lastArchive = null;
         list.FormattingEnabled = true;
         list.Format += (_, e) =>
         {
@@ -106,6 +133,18 @@ sealed class RecoveryDialog : Window
             bool Fits(string value) => TextRenderer.MeasureText(value, list.Font, Size.Empty,
                 TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width <= width;
             string full = item.DisplayName;
+            if (item.RecoveryBase != null && item.PendingGroup != null)
+            {
+                // The archive label already includes a unique copy number.
+                string group = full[..^item.Name.Length];
+                int space = width - TextRenderer.MeasureText(group, list.Font, Size.Empty,
+                    TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width;
+                if (lastArchive is not { } last || last.Name != item.Name || last.Space != space ||
+                    !ReferenceEquals(last.Font, list.Font))
+                    lastArchive = (item.Name, space, list.Font, LocationText(item.Name, v => Fits(group + v)));
+                e.Value = group + lastArchive.Value.Label;
+                return;
+            }
             if (Fits(full)) return;
             string prefix = $"{number}. " + full[..^item.Name.Length];
 #if WINFSP_DEV
@@ -550,6 +589,7 @@ sealed class RecoveryDialog : Window
                 ShowLocation(selected.PathOnDisk, "이전 사본을 찾고 있습니다.");
                 try
                 {
+                    RecoveryItem? retryVersion = null;
                     while (!token.IsCancellationRequested)
                     {
                         var versions = await Task.Run(() => selected.History(plan, profile, token), token);
@@ -560,8 +600,9 @@ sealed class RecoveryDialog : Window
                             return;
                         }
                         ShowLocation(selected.PathOnDisk, "현재 PC 저장본 위치");
-                        using var dialog = new RecoveryDialog(null, recoveryRoot, versions, plan, null);
+                        using var dialog = new RecoveryDialog(null, recoveryRoot, versions, plan, null, retryItem: retryVersion);
                         if (dialog.ShowDialog(this) != DialogResult.Retry) break;
+                        retryVersion = dialog.SelectedRecovery;
                     }
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -747,6 +788,7 @@ sealed class RecoveryDialog : Window
             CancelLookup();
             OfferServerCopy(null);
             if (list.SelectedItem is not RecoveryItem item) return;
+            SelectedRecovery = item;
             state.ForeColor = ForeColor;
             hint.Text = item.PreviousEdit ? "저장이 중단되기 전의 사본입니다. ‘다른 이름으로 저장’으로 복구하세요."
                 : item.RecoveryBase != null ? "복구본 번호는 시간순이 아닙니다. 파일 크기와 수정 시각을 확인하세요."
@@ -876,6 +918,18 @@ sealed class RecoveryDialog : Window
         compare.Visible = allowComparison && !emptyWork;
         Controls.AddRange([result, compare, note, serverCopy, footer]);
         list.DataSource = items;
+        // Native combo rows retain the text formatted before the initial DPI layout.
+        Load += (_, _) => { if (DeviceDpi != 96) list.RefreshLabels(); };
+        if (!working && retryItem != null)
+        {
+            Shown += (_, _) =>
+            {
+                int index = RetryIndex(items, retryItem);
+                if (index >= 0) list.SelectedIndex = index;
+                else hint.Text = "이전 선택을 찾지 못했습니다. 저장할 파일을 다시 확인하세요.";
+                list.Select();
+            };
+        }
         KeyBlocked();
         FormClosing += (_, e) =>
         {
