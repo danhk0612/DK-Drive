@@ -157,14 +157,33 @@ static class CacheChecks
         Console.WriteLine("PASS reclaim close during retry");
     }
 
-    static void ReclaimRound(int[] sizes, int request, bool locked)
+    internal static void Fit()
     {
+        const int unit = 256 * 1024;
+        ReclaimRound([19 * unit, 16 * unit, 18 * unit], 18 * unit, false);
+        ReclaimRound([16 * unit, 19 * unit, 18 * unit], 18 * unit, false);
+        ReclaimRound([19 * unit, 18 * unit, 17 * unit], 16 * unit, false, 17 * unit);
+        ReclaimRound([16 * unit, 19 * unit], 18 * unit, false, 19 * unit);
+        ReclaimRound([19 * unit, 17 * unit, unit], 18 * unit, false);
+        ReclaimRound([17 * unit, 32 * unit], 18 * unit, false, 32 * unit);
+        ReclaimRound([3 * unit, unit, 2 * unit], 2 * unit, false);
+        ReclaimRound([3 * unit, 4096, 4096], 8192, false);
+        ReclaimRound([12288, 4096], 8192, false, 12288);
+        ReclaimRound([20 * unit, 17 * unit], 18 * unit, false, 20 * unit);
+        ReclaimRound([19 * unit, 16 * unit, 18 * unit - 1], 18 * unit - 100, false, detached: true);
+    }
+
+    static void ReclaimRound(int[] sizes, int request, bool locked, int? expected = null, bool detached = false)
+    {
+        static int Charge(int length) => (length + 4095) / 4096 * 4096;
         using var store = new Store(1);
         var data = new byte[Math.Max(sizes.Max(), request)];
         var attempts = new int[sizes.Length];
         string reads = store.Area("reads");
+        bool removed = false;
         Entry[] List(string dir) => dir switch
         {
+            "" when removed => [new Entry("new", true, 0)],
             "" => [new Entry("old", true, 0), new Entry("new", true, 0)],
             "old" => sizes.Select((s, i) => new Entry($"f{i}", false, s)).ToArray(),
             _ => [new Entry("target", false, request)]
@@ -178,7 +197,7 @@ static class CacheChecks
                 return new Downloaded(path, Convert.ToHexString(SHA256.HashData(bytes)));
             }, new Profile { DirTime = 600 })
         {
-            CacheLimit = sizes.Sum(), ReportChanges = _ => { },
+            CacheLimit = sizes.Sum(Charge), ReportChanges = _ => { },
             BeforeRemoveRead = path =>
             {
                 int index = int.Parse(Path.GetFileName(path)) - 1;
@@ -194,6 +213,19 @@ static class CacheChecks
         fs.LoadRoot();
         for (int i = 0; i < sizes.Length; i++) Check(Read($@"\old\f{i}") == 0, "reclaim seed");
         fs.RefreshListing();
+        if (detached)
+        {
+            var handles = new List<FileStream>();
+            try
+            {
+                for (int i = 1; i <= sizes.Length; i++) handles.Add(File.OpenRead(store.PathOf(i)));
+                removed = true;
+                byte[] sd = null;
+                Check(fs.GetSecurityByName(@"\new", out _, ref sd) == 0 &&
+                    attempts.All(n => n == 1), "detach before size selection");
+            }
+            finally { foreach (var handle in handles) handle.Dispose(); }
+        }
         if (locked)
         {
             var handles = new List<FileStream>();
@@ -222,8 +254,9 @@ static class CacheChecks
         long before = Stopwatch.GetTimestamp();
         Check(Read(@"\new\target") == 0 && store.Fetches == sizes.Length + 1, "reclaim download");
         double ms = Stopwatch.GetElapsedTime(before).TotalMilliseconds;
-        int freed = sizes.Where((_, i) => !File.Exists(store.PathOf(i + 1))).Sum();
-        Check(freed == request && attempts.All(n => n <= 1), "wrong reclaim size or repeated attempt");
+        int freed = sizes.Where((_, i) => !File.Exists(store.PathOf(i + 1))).Sum(Charge);
+        Check(freed == (expected ?? Charge(request)) && attempts.All(n => n <= 1),
+            $"wrong reclaim size or repeated attempt: request={request} freed={freed}");
         if (locked) Check(attempts.Sum() == sizes.Length / 2, "unlocked copies not retried");
         Console.WriteLine($"PASS reclaim request={request} freed={freed} attempts={attempts.Sum()} ms={ms:F2}");
         fs.ReleaseReads();

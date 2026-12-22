@@ -321,52 +321,87 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     // Build once on pressure, not once per replacement. A listing refresh
     // can run while a detached copy is being hashed and invalidate this queue.
     const long LargeRead = 1024 * 1024;
-    sealed class Bucket(long minimum) : Queue<KeyValuePair<string, Downloaded>>
+    // Only charged sizes that still have candidates are searchable. Identical
+    // sizes share a FIFO. Held copies rejoin on the next download attempt.
+    sealed class Candidates<T>
     {
-        public readonly long Minimum = minimum;
-        public int Remaining;
-    }
+        readonly SortedSet<long> sizes = new();
+        readonly Dictionary<long, Queue<T>> groups = new();
+        List<(T Item, long Bytes)> held;
+        public int Count { get; private set; }
 
-    sealed class Candidates
-    {
-        public readonly SortedList<long, Bucket> Groups = new();
-        public int Count;
-
-        public void Add(KeyValuePair<string, Downloaded> item, long bytes)
+        public void Add(T item, long bytes)
         {
-            // Four ranges per doubling keep the number of queues bounded
-            // even when every file has a different length.
-            long key = 0;
-            if (bytes >= LargeRead)
+            if (!groups.TryGetValue(bytes, out var queue))
             {
-                int shift = System.Numerics.BitOperations.Log2((ulong)bytes) - 2;
-                key = (bytes >> shift) << shift;
+                groups.Add(bytes, queue = new(1));
+                sizes.Add(bytes);
             }
-            if (!Groups.TryGetValue(key, out var queue)) Groups.Add(key, queue = new(key));
             queue.Enqueue(item);
             Count++;
         }
 
-        public Bucket Select(long deficit)
+        public void Hold(T item, long bytes) => (held ??= new()).Add((item, bytes));
+
+        public void RestoreHeld()
         {
-            // Prefer the largest fitting range, then the smallest oversize.
-            Bucket best = null;
-            for (int i = 0; i < Groups.Count; i++)
+            if (held == null) return;
+            foreach (var (item, bytes) in held) Add(item, bytes);
+            held = null;
+        }
+
+        long Select(long deficit)
+        {
+            if (sizes.Count == 1) return sizes.Min;
+            if (groups.ContainsKey(deficit)) return deficit;
+            if (sizes.Min > deficit) return sizes.Min;
+            if (sizes.Max < deficit) return sizes.Max;
+            var smaller = sizes.GetViewBetween(0, deficit);
+            long below = smaller.Max;
+            long above = sizes.GetViewBetween(deficit, long.MaxValue).Min;
+            long rest = deficit - below;
+            if (groups.TryGetValue(rest, out var peers) && (rest != below || peers.Count >= 2)) return below;
+            // A single slightly larger copy can avoid deleting two near peers.
+            // Across wider gaps keep combining smaller large files first.
+            if (deficit >= LargeRead && below < LargeRead) return above;
+            int shift = System.Numerics.BitOperations.Log2((ulong)deficit) - 2;
+            if ((above >> shift) == (deficit >> shift)) return above;
+
+            // Don't spend smaller copies if we would still have to evict the
+            // larger one. Limit the search while holding the volume gate.
+            long left = deficit;
+            int sizesLeft = 32;
+            foreach (long bytes in smaller.Reverse())
             {
-                var queue = Groups.Values[i];
-                if (queue.Remaining == 0) continue;
-                if (queue.Minimum > deficit)
-                    return deficit >= LargeRead && best?.Minimum == 0 ? queue : best ?? queue;
-                best = queue;
+                int count = groups[bytes].Count;
+                if (count > (left - 1) / bytes) return below;
+                left -= bytes * count;
+                if (--sizesLeft == 0) break;
             }
-            return best;
+            return above;
+        }
+
+        public T Take(long deficit)
+        {
+            long bytes = Select(deficit);
+            var queue = groups[bytes];
+            var item = queue.Dequeue();
+            Count--;
+            if (queue.Count == 0)
+            {
+                groups.Remove(bytes);
+                sizes.Remove(bytes);
+            }
+            else if (queue.Capacity >= 4096 && queue.Count <= queue.Capacity / 4) queue.TrimExcess();
+            return item;
         }
     }
-    Candidates expired;
 
-    Candidates FindExpired()
+    Candidates<KeyValuePair<string, Downloaded>> expired;
+
+    Candidates<KeyValuePair<string, Downloaded>> FindExpired()
     {
-        var result = new Candidates();
+        var result = new Candidates<KeyValuePair<string, Downloaded>>();
         foreach (var item in reads)
         {
             if (ListedParent(item.Key) || !allocations.TryGetValue(item.Value.Path, out var copy)) continue;
@@ -381,16 +416,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     {
         TrimSparse(reads);
         TrimSparse(allocations);
-        if (expired == null) return;
-        if (reads.Count == 0 || expired.Count / 2 > reads.Count) expired = null;
-        else
-        {
-            for (int i = 0; i < expired.Groups.Count; i++)
-            {
-                var queue = expired.Groups.Values[i];
-                if (queue.Capacity >= 4096 && queue.Count <= queue.Capacity / 4) queue.TrimExcess();
-            }
-        }
+        if (reads.Count == 0 || expired?.Count / 2 > reads.Count) expired = null;
     }
 
     // Called only at a restartable download boundary. Never yield inside
@@ -403,33 +429,22 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             temporary > CacheLimit - used - charge * copies;
         if (!Needed()) return;
         var candidates = expired ??= FindExpired();
-        for (int i = 0; i < candidates.Groups.Count; i++)
-        {
-            var group = candidates.Groups.Values[i];
-            group.Remaining = group.Count;
-        }
+        candidates.RestoreHeld();
         Queue<string> batch = null;
-        while (Needed() && expired == candidates && currentRequest())
+        while (candidates.Count > 0 && Needed() && expired == candidates && currentRequest())
         {
-            // Avoid hashing hundreds of tiny files for a large shortfall.
-            // Re-evaluate after every batch and visit held copies only once.
             long deficit = temporary - (CacheLimit - used - charge * copies);
-            var queue = candidates.Select(deficit);
-            if (queue == null) break;
-            bool group = queue.Remaining > 1 && deficit >= MinBatch * 4096L;
-            while (queue.Remaining > 0 && deficit > 0)
+            bool group = candidates.Count > 1 && deficit >= MinBatch * 4096L;
+            while (candidates.Count > 0 && deficit > 0)
             {
-                queue.Remaining--;
-                candidates.Count--;
-                var item = queue.Dequeue();
+                var item = candidates.Take(deficit);
                 var (name, copy) = item;
                 if (ListedParent(name) || local.Contains(name) ||
                     !ReferenceEquals(reads.GetValueOrDefault(name), copy) ||
                     !allocations.TryGetValue(copy.Path, out var allocation)) continue;
                 if (allocation.Handles != 0)
                 {
-                    queue.Enqueue(item);
-                    candidates.Count++;
+                    candidates.Hold(item, allocation.Bytes);
                     continue;
                 }
                 reads.Remove(name);
@@ -440,19 +455,20 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                 }
                 (batch ??= new()).Enqueue(copy.Path);
                 deficit -= allocation.Bytes;
-                if (batch.Count == MaxBatch || deficit < queue.Minimum) break;
+                if (batch.Count == MaxBatch) break;
             }
             if (batch is { Count: > 0 }) RetireBatch(batch, run);
         }
         if (expired != candidates || !Needed() || !currentRequest()) return;
-        var pending = allocations.Where(p => p.Value.RetryDelete && p.Value.LastAttempt != reclaimPass).ToArray();
-        int next = 0;
-        while (next < pending.Length && expired == candidates && Needed() && currentRequest())
+        var pending = new Candidates<KeyValuePair<string, Allocation>>();
+        foreach (var pair in allocations)
+            if (pair.Value.RetryDelete && pair.Value.LastAttempt != reclaimPass) pending.Add(pair, pair.Value.Bytes);
+        while (pending.Count > 0 && expired == candidates && Needed() && currentRequest())
         {
             long deficit = temporary - (CacheLimit - used - charge * copies);
-            while (next < pending.Length && deficit > 0)
+            while (pending.Count > 0 && deficit > 0)
             {
-                var (path, copy) = pending[next++];
+                var (path, copy) = pending.Take(deficit);
                 if (copy.Handles != 0 || !copy.RetryDelete || copy.LastAttempt == reclaimPass ||
                     allocations.GetValueOrDefault(path) != copy) continue;
                 if (copy.Bytes >= deficit && batch is not { Count: > 0 })

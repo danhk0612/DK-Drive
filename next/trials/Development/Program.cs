@@ -693,6 +693,21 @@ if (args is ["--cache-cycles"])
     CacheCycleChecks.Run();
     return;
 }
+if (args is ["--verify-cache-race"])
+{
+    CacheRaceChecks.Run();
+    return;
+}
+if (args is ["--verify-cache-history"])
+{
+    CacheCycleChecks.History();
+    return;
+}
+if (args is ["--verify-fit"])
+{
+    CacheChecks.Fit();
+    return;
+}
 if (args is ["--verify-reclaim"])
 {
     CacheChecks.Reclaim();
