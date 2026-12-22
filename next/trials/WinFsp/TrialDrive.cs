@@ -163,6 +163,8 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     protected virtual byte[] ReadSmall(string name, long size, long generation) => FetchSmall(name, size);
     protected virtual bool DiskReadActive => false;
     internal Func<long> AvailableSpace { get; init; } = () => new DriveInfo(Path.GetPathRoot(stage)).AvailableFreeSpace;
+    internal Func<long> HistorySpace { get; init; } = () => new DriveInfo(Path.GetPathRoot(history)).AvailableFreeSpace;
+    internal Action BeforeHistoryFlush { get; init; }
     // Only the development mount has a shared disk budget. Keep pending edits
     // outside it so reducing the limit never makes recovery inaccessible.
     internal long CacheLimit { get; init; } = long.MaxValue;
@@ -259,6 +261,20 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     {
         if (allocations.Remove(path, out var allocation)) temporary -= allocation.Bytes;
     }
+    // Build once on pressure, not once per replacement. A listing refresh
+    // can run while a detached copy is being hashed and invalidate this queue.
+    Queue<KeyValuePair<string, Downloaded>> expired;
+    bool ListedParent(string name) =>
+        loaded.GetAlternateLookup<ReadOnlySpan<char>>().Contains(Path.GetDirectoryName(name.AsSpan()));
+
+    protected void TrimReadTables()
+    {
+        TrimSparse(reads);
+        TrimSparse(allocations);
+        if (reads.Count == 0 || expired?.Count / 2 > reads.Count) expired = null;
+        else if (expired is { Capacity: >= 4096 } && expired.Count <= expired.Capacity / 4) expired.TrimExcess();
+    }
+
     // Called only at a restartable download boundary. Never yield inside
     // Fits, which also runs in the middle of edits and directory traversal.
     protected void ReclaimForDownload(long size, int copies)
@@ -268,21 +284,28 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         bool Needed() => charge <= (CacheLimit - used) / copies &&
             temporary > CacheLimit - used - charge * copies;
         if (!Needed()) return;
-        foreach (var (path, copy) in allocations.Where(p => p.Value.RetryDelete).ToArray())
+        var candidates = expired ??= new(reads.Where(p => !ListedParent(p.Key)));
+        int remaining = candidates.Count;
+        while (remaining-- > 0 && Needed() && expired == candidates && candidates.TryDequeue(out var item))
         {
-            if (!Needed()) return;
-            if (copy.Handles == 0 && copy.RetryDelete && allocations.GetValueOrDefault(path) == copy)
-                Retire(path, outsideGate: true);
-        }
-        if (!Needed()) return;
-        foreach (var (name, copy) in reads.ToArray())
-        {
-            if (!Needed()) return;
-            if (loaded.Contains(Parent(name)) || local.Contains(name) ||
-                reads.GetValueOrDefault(name) != copy ||
-                !allocations.TryGetValue(copy.Path, out var allocation) || allocation.Handles != 0) continue;
+            var (name, copy) = item;
+            if (ListedParent(name) || local.Contains(name) ||
+                !ReferenceEquals(reads.GetValueOrDefault(name), copy) ||
+                !allocations.TryGetValue(copy.Path, out var allocation)) continue;
+            if (allocation.Handles != 0)
+            {
+                candidates.Enqueue(item);
+                continue;
+            }
             reads.Remove(name);
             Retire(copy.Path, outsideGate: true);
+        }
+        if (expired != candidates || !Needed()) return;
+        foreach (var (path, copy) in allocations.Where(p => p.Value.RetryDelete).ToArray())
+        {
+            if (expired != candidates || !Needed()) return;
+            if (copy.Handles == 0 && copy.RetryDelete && allocations.GetValueOrDefault(path) == copy)
+                Retire(path, outsideGate: true);
         }
     }
 
@@ -299,7 +322,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         foreach (var (name, copy) in reads)
         {
             string path = copy.Path;
-            if (loaded.Contains(Parent(name)) || local.Contains(name) ||
+            if (ListedParent(name) || local.Contains(name) ||
                 !allocations.TryGetValue(path, out var allocation) || allocation.Handles != 0) continue;
             Retire(path);
             // Never route a locked copy back through path-only deletion.
@@ -426,6 +449,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         listings.Clear();
         current = generation;
         generationId++;
+        expired = null;
         loaded.Clear();
         nextCheck = Environment.TickCount64 + lifetimeMs;
     }
@@ -537,6 +561,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     protected void ListingFailed()
     {
         Offline = true;
+        expired = null;
         loaded.Clear();
     }
 
@@ -617,6 +642,8 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         {
             TrimSparse(entries);
             TrimSparse(origins);
+            TrimSparse(nodes);
+            TrimSparse(childrenByFolder);
             Listed(dir, batch, keep);
         }
         remote.UnionWith(folders);
@@ -1213,7 +1240,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         {
             using var source = File.Open(node?.Preview ?? Disk(name), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             long charge = Charge(source.Length);
-            if (charge > new DriveInfo(Path.GetPathRoot(history)).AvailableFreeSpace)
+            if (charge > HistorySpace())
                 return Refuse(name, Request.Backup, SpaceIssue.Disk);
             if (node?.Preview != null && !receipts.PrepareNew(name, Disk(name))) return STATUS_IO_DEVICE_ERROR;
             if (charge > historyLimit - used || !Snapshot(name, node, source, charge))
@@ -1262,10 +1289,16 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         }
         if (!Fits(charge)) return false;
         string pending = path + ".partial";
-        using (var copy = File.Open(pending, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        using (var copy = new FileInfo(pending).Create(FileMode.CreateNew,
+            FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.Synchronize,
+            FileShare.None, 65536, FileOptions.SequentialScan, null))
         {
+            // Only this newly created file is disposable until the snapshot is durable.
+            Reader.SetTemporary(copy, true);
             source.CopyTo(copy);
+            BeforeHistoryFlush?.Invoke();
             copy.Flush(true);
+            Reader.SetTemporary(copy, false);
         }
         File.Move(pending, path);
         return true;
@@ -1417,6 +1450,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         // Re-list just this parent on its next lookup, never during the move.
         if (!localOnly.Remove(node.Name))
         {
+            expired = null;
             loaded.Remove(Parent(node.Name));
             if (reads.Remove(node.Name, out var cached)) Retire(cached.Path);
         }

@@ -192,12 +192,12 @@ sealed class Reader(int port, string token) : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool SetFileInformationByHandle(SafeFileHandle file, int infoClass, ref int info, uint size);
 
-    static void SetTemporary(FileStream stream, bool temporary)
+    internal static void SetTemporary(FileStream stream, bool temporary)
     {
         const int FileDispositionInfo = 4;
         int delete = temporary ? 1 : 0;
         if (!SetFileInformationByHandle(stream.SafeFileHandle, FileDispositionInfo, ref delete, sizeof(int)))
-            throw new IOException("임시 읽기 파일의 보관 상태를 설정하지 못했습니다.",
+            throw new IOException("임시 파일의 보관 상태를 설정하지 못했습니다.",
                 new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
     }
 

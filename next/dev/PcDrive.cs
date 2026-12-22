@@ -595,6 +595,7 @@ sealed class PcDrive : IDisposable
                 Add(current, Fsp.Interop.NotifyAction.Added);
             }
             TrimSparse(observations);
+            TrimSparse(snapshots);
             if (changes.Count != 0) ReportChanges(changes.ToArray());
         }
         // WinFsp fine-grained dispatch. All mutable filesystem state stays
@@ -690,6 +691,8 @@ sealed class PcDrive : IDisposable
             {
                 while (retired.TryDequeue(out var path)) Retire(path, outsideGate: true);
                 if (size >= 0) ReclaimForDownload(size, copies);
+                TrimReadTables();
+                if (retired.Capacity >= 4096 && retired.Count <= retired.Capacity / 4) retired.TrimExcess();
             }
             finally
             {

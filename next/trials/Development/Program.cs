@@ -20,9 +20,17 @@ static void CheckInterruptedSave(string mode)
         var stage = Directory.CreateDirectory(Path.Combine(state, "stage")).FullName;
         var history = Directory.CreateDirectory(Path.Combine(state, "history")).FullName;
         var receipts = new Receipts(state, profile.Id);
-        var fs = new PcDrive.EditVolume(stage, history, receipts, _ => [],
+        bool space = mode.StartsWith("space-"), offline = false, failFlush = false;
+        long free = long.MaxValue;
+        string existing = Path.Combine(history, "old.partial");
+        if (space) File.WriteAllBytes(existing, [55]);
+        var fs = new PcDrive.EditVolume(stage, history, receipts, _ => offline ? throw new IOException("offline") : [],
             (_, _, _) => throw new IOException("unexpected download"), profile)
-            { ReportChanges = _ => { }, CacheLimit = mode == "rejected" ? 4095 : long.MaxValue };
+        {
+            ReportChanges = _ => { }, CacheLimit = space ? 8192 : mode == "rejected" ? 4095 : long.MaxValue,
+            HistorySpace = () => space || failFlush ? free : new DriveInfo(Path.GetPathRoot(history)).AvailableFreeSpace,
+            BeforeHistoryFlush = () => { if (failFlush) throw new IOException("disk full", unchecked((int)0x80070070)); }
+        };
         fs.LoadRoot();
         const string path = @"\report.txt", draft = @"\draft.tmp";
         List<RecoveryItem> Review() => PendingCache.ForReview(plan.WriteRoot(profile), state);
@@ -42,6 +50,69 @@ static void CheckInterruptedSave(string mode)
             Check(fs.Create(name, 0, 3, 0, null, 0, out var n, out var d, out _, out _) == 0, "create");
             try { Write(n, d, value); fs.Cleanup(n, d, name, 0); }
             finally { fs.Close(n, d); }
+        }
+        if (space)
+        {
+            Create(path);
+            Create(draft, 99);
+            string original = receipts.Record("report.txt"), incoming = receipts.Record("draft.tmp");
+            var proof = File.ReadAllBytes(original);
+            var otherProof = File.ReadAllBytes(incoming);
+            string[] History() => Directory.GetFiles(history, "*", SearchOption.AllDirectories);
+            byte ByteAt(string name)
+            {
+                using var input = File.Open(stage + name, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                Check(input.Length == 1, "length changed");
+                return (byte)input.ReadByte();
+            }
+            void Intact()
+            {
+                Check(ByteAt(path) == 77 && ByteAt(draft) == 99 &&
+                    File.ReadAllBytes(original).SequenceEqual(proof) && File.ReadAllBytes(incoming).SequenceEqual(otherProof),
+                    "lost edit or receipt");
+                Check(History() is [var only] && only == existing && File.ReadAllBytes(existing) is [55], "changed prior history");
+            }
+            bool rename = mode is "space-rename" or "space-offline";
+            string name = rename ? draft : path;
+            Check(fs.Open(name, 0, 3, out var n, out var d, out _, out _) == 0, "space open");
+            int Save() => rename ? fs.Rename(n, d, draft, path, true) : mode == "space-shrink"
+                ? fs.SetFileSize(n, d, 0, false, out _) : fs.Overwrite(n, d, 0, false, 0, out _);
+            try
+            {
+                failFlush = mode == "space-flush";
+                free = failFlush ? 4096 : 4095;
+                Check(Save() == unchecked((int)0xC000007F) && fs.LastSpaceIssue == TrialDrive.SpaceIssue.Disk,
+                    mode + " did not block mutation");
+                Intact();
+                free = 4096;
+                failFlush = false;
+                if (mode == "space-offline")
+                {
+                    void Probe(bool disconnected)
+                    {
+                        offline = disconnected;
+                        fs.RefreshListing();
+                        // Both edit names are local and intentionally bypass remote listing.
+                        byte[] security = null;
+                        fs.GetSecurityByName(@"\probe", out _, ref security);
+                        Check(fs.Offline == disconnected, "unexpected connection state");
+                    }
+                    Probe(true);
+                    Check(Save() < 0, "offline replacement");
+                    Intact();
+                    Probe(false);
+                }
+                Check(Save() == 0 && fs.LastSpaceIssue == TrialDrive.SpaceIssue.None, mode + " retry blocked");
+                if (!rename) Write(n, d, 88);
+                fs.Cleanup(n, d, path, 0);
+            }
+            finally { fs.Close(n, d); }
+            Check(ByteAt(path) == (rename ? 99 : 88) && (rename ? !File.Exists(stage + draft) : ByteAt(draft) == 99) &&
+                PcDrive.CanResume(plan, profile, Review()), "retry recovery");
+            Check(File.ReadAllBytes(existing) is [55] && File.ReadAllBytes(History().Single(x => x != existing)) is [77],
+                "wrong history after retry");
+            Console.WriteLine($"PASS {mode} preserves history, both edits and receipts until retry");
+            return;
         }
         if (mode == "replace-guard")
         {
@@ -183,6 +254,20 @@ static void CheckInterruptedSave(string mode)
         {
             var saved = Review().Single(i => i.PreviousEdit).PathOnDisk;
             var folder = Path.GetDirectoryName(saved);
+            string previous = receipts.Record("report.txt") + StageReceipt.PreviousSuffix;
+            byte[] savedProof = File.ReadAllBytes(previous);
+            failFlush = true;
+            Check(fs.Open(path, 0, 3, out node, out file, out _, out _) == 0, "retry incomplete edit");
+            try
+            {
+                Check(fs.Overwrite(node, file, 0, false, 0, out _) == unchecked((int)0xC000007F) &&
+                    fs.LastSpaceIssue == TrialDrive.SpaceIssue.Disk, "retry ignored full disk");
+                fs.Cleanup(node, file, path, 0);
+            }
+            finally { failFlush = false; fs.Close(node, file); }
+            Held();
+            Check(Directory.GetFiles(folder).Single() == saved && File.ReadAllBytes(previous).SequenceEqual(savedProof),
+                "failed retry changed the last verified history");
             File.Copy(saved, Path.Combine(folder, Guid.NewGuid().ToString("N")));
             var copies = Directory.GetFiles(folder);
             Check(copies.Length == 2, "expected two recovery candidates");
@@ -585,6 +670,17 @@ if (args.Length != 0 && args[0] == "--repeat-queue")
 if (args is ["--verify-queue"])
 {
     await QueuedReadChecks.Run();
+    return;
+}
+if (args is ["--verify-space"])
+{
+    foreach (var mode in new[] { "space-flush", "space-overwrite", "space-shrink", "space-rename", "space-offline" })
+        CheckInterruptedSave(mode);
+    return;
+}
+if (args is ["--bulk-cache"])
+{
+    CacheChecks.Bulk();
     return;
 }
 if (args is ["--verify-cleanup"])
