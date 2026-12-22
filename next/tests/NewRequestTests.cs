@@ -108,4 +108,104 @@ public class NewRequestTests
         }
         finally { root.Delete(true); }
     }
+
+    [Theory]
+    [InlineData("success")]
+    [InlineData("stale")]
+    [InlineData("cancel")]
+    [InlineData("changed")]
+    [InlineData("unknown")]
+    [InlineData("local")]
+    [InlineData("permission")]
+    [InlineData("busy")]
+    [InlineData("interrupted")]
+    [InlineData("overlap")]
+    public void FinishRequiresCurrentProof(string scenario)
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var p = new Profile { Drive = "T:", Host = "localhost", User = "test", ReadOnly = false, Folder = "/" };
+            var plan = new MountPlan("unused.exe", root.FullName, ServerIdentity.TrustFile(root.FullName, p));
+            var store = new NewFileRequest(plan, p);
+            const string name = "draft.txt";
+            MountTests.WriteStageReceipt(plan, p, name, false);
+            var item = Assert.Single(PendingCache.ForReview(plan.WriteRoot(p), plan.CachePath(p)));
+            var pin = new ServerIdentity("ssh-ed25519", Convert.ToBase64String(
+                [0, 0, 0, 11, .. "ssh-ed25519"u8, 0, 0, 0, 32, .. RandomNumberGenerator.GetBytes(32)]));
+            pin.Save(root.FullName, p);
+            var entry = new NewFileRequest.Entry(Guid.NewGuid(), name, "/draft.txt",
+                Convert.ToHexString(item.InspectedHash!), pin.Fingerprint);
+            string request, ready;
+            using (var held = store.Begin(entry)) request = held.Name;
+            using (var held = store.Prepare(entry, new(1, 2, 420))) ready = held.Name;
+            var bytes = File.ReadAllBytes(request);
+            var proof = File.ReadAllBytes(ready);
+            var selected = Assert.Single(store.Pending());
+            Assert.False(store.FinishVerified(selected, (_, _) => throw new InvalidOperationException()));
+            var confirmed = Assert.Single(store.Review((_, _) => SftpCreate.Confirmation.Confirmed));
+            if (scenario == "local") File.WriteAllText(item.PathOnDisk, "other");
+            if (scenario == "stale") confirmed = confirmed with { Id = Guid.NewGuid() };
+            if (scenario == "permission") File.WriteAllText(plan.KnownHosts, "");
+            using var cancel = new CancellationTokenSource();
+            int checks = 0;
+            SftpCreate.Confirmation Observe(NewFileRequest.Entry current, NewFileRequest.Permissions access)
+            {
+                checks++;
+                Assert.Equal(entry, current);
+                if (scenario == "cancel") cancel.Cancel();
+                if (scenario == "overlap")
+                {
+                    Assert.ThrowsAny<IOException>(() => store.Begin(entry with { Id = Guid.NewGuid() }));
+                    Assert.ThrowsAny<IOException>(() => File.Delete(item.PathOnDisk));
+                }
+                return scenario switch
+                {
+                    "changed" => SftpCreate.Confirmation.Changed,
+                    "unknown" => SftpCreate.Confirmation.Unverified,
+                    _ => SftpCreate.Confirmation.Confirmed
+                };
+            }
+            if (scenario == "cancel")
+                Assert.Throws<OperationCanceledException>(() => store.FinishVerified(confirmed, Observe, cancel.Token));
+            else
+            {
+                using var busy = scenario == "busy" ? File.OpenRead(ready)
+                    : scenario == "interrupted" ? File.OpenRead(request) : null;
+                Assert.Equal(scenario is "success" or "overlap", store.FinishVerified(confirmed, Observe));
+            }
+            Assert.Equal(scenario is "stale" or "local" or "permission" ? 0 : 1, checks);
+            var restarted = new NewFileRequest(plan, p);
+            var archive = Path.Combine(Path.GetDirectoryName(request)!, "completed", entry.Id.ToString("N"));
+            if (scenario == "interrupted")
+            {
+                Assert.False(File.Exists(ready));
+                Assert.Equal(entry.Id, Assert.Single(restarted.Pending()).Id);
+                Assert.ThrowsAny<IOException>(() => restarted.Begin(entry with { Id = Guid.NewGuid() }));
+                Assert.True(restarted.FinishVerified(confirmed, Observe));
+                Assert.Equal(2, checks);
+            }
+            if (scenario is "success" or "overlap" or "interrupted")
+            {
+                Assert.Empty(restarted.Pending());
+                Assert.False(restarted.HasPending());
+                Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(archive, Path.GetFileName(request))));
+                Assert.Equal(proof, File.ReadAllBytes(Path.Combine(archive, Path.GetFileName(ready))));
+                Assert.Equal("local", File.ReadAllText(item.PathOnDisk));
+                Assert.Throws<RecoveryChanged>(() => restarted.Begin(entry));
+                var next = entry with { Id = Guid.NewGuid() };
+                using (restarted.Begin(next)) { }
+                using (restarted.Prepare(next, new(1, 2, 420))) { }
+                Assert.False(restarted.FinishVerified(confirmed, (_, _) => throw new InvalidOperationException()));
+                Assert.Equal(next.Id, Assert.Single(restarted.Pending()).Id);
+            }
+            else
+            {
+                Assert.Equal(bytes, File.ReadAllBytes(request));
+                Assert.Equal(proof, File.ReadAllBytes(ready));
+                Assert.Equal(entry.Id, Assert.Single(restarted.Pending()).Id);
+            }
+        }
+        finally { root.Delete(true); }
+    }
 }

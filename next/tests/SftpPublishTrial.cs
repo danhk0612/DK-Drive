@@ -69,18 +69,8 @@ internal sealed partial class SftpPublishTrial
         return null;
     }
 
-    // SSH.NET exposes POSIX permissions, not the NAS-specific ACL.
-    static Access? ReadAccess(SftpClient client, string path)
-    {
-        var a = client.Get(path).Attributes;
-        if (!a.IsRegularFile || a.IsSymbolicLink || a.UserId < 0 || a.GroupId < 0 ||
-            a.IsUIDBitSet || a.IsGroupIDBitSet || a.IsStickyBitSet) return null;
-        static int Bits(bool read, bool write, bool execute) => (read ? 4 : 0) + (write ? 2 : 0) + (execute ? 1 : 0);
-        return new(a.UserId, a.GroupId,
-            Bits(a.OwnerCanRead, a.OwnerCanWrite, a.OwnerCanExecute) * 64 +
-            Bits(a.GroupCanRead, a.GroupCanWrite, a.GroupCanExecute) * 8 +
-            Bits(a.OthersCanRead, a.OthersCanWrite, a.OthersCanExecute));
-    }
+    static Access? ReadAccess(SftpClient client, string path) => NewFileObservation.ReadAccess(client, path) is { } a
+        ? new Access(a.Owner, a.Group, a.Mode) : null;
     public string Backup => scratch + ".original";
     public string Upload => scratch + ".upload";
 

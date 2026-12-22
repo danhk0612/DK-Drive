@@ -1094,6 +1094,17 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
             Assert.Equal("unfinished", File.ReadAllText(interrupted));
             Assert.Equal(proof, File.ReadAllBytes(savedRequest));
             Assert.Equal("local", File.ReadAllText(pc.PathOnDisk));
+            if (Environment.GetEnvironmentVariable("DK_TEST_REQUEST_UI") == "1")
+            {
+                await WindowsTests.CheckRequestReview(p, plan, secret, "전송 결과 미확인");
+                File.Delete(interrupted);
+                await WindowsTests.CheckRequestReview(p, plan, secret, "서버 파일이 요청과 다릅니다");
+                Assert.Equal("other", File.ReadAllText(At("files/별도.txt")));
+                File.Delete(pc.PathOnDisk);
+                File.Delete(Path.Combine(plan.CachePath(p), "stage", "별도.txt"));
+                Assert.Empty(PendingCache.ForReview(plan.WriteRoot(p), plan.CachePath(p)));
+                await WindowsTests.CheckRequestReview(p, plan, secret, null);
+            }
         }
         finally
         {

@@ -102,6 +102,8 @@ internal sealed class NewFileRequest(MountPlan plan, Profile profile)
     internal FileStream Begin(Entry entry)
     {
         var slot = Slot(entry.Name);
+        RecoveryItem.CheckWorkPath(plan.Root, Completed(entry.Id));
+        if (entry.Id == Guid.Empty || Directory.Exists(Completed(entry.Id))) throw new RecoveryChanged();
         // An orphaned proof is also evidence of a previous operation.
         try { using var existing = Open(slot + ".ready"); throw new RecoveryChanged(); }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { }
@@ -136,17 +138,79 @@ internal sealed class NewFileRequest(MountPlan plan, Profile profile)
 
     // Discover from the request directory even when the PC file is gone. Never replay,
     // rename, remove or mark a PC edit complete as a side effect of this query.
-    internal IEnumerable<Result> Review(Func<Entry, Permissions, SftpCreate.Confirmation> observe)
+    IEnumerable<string> Slots()
     {
         RecoveryItem.CheckWorkPath(plan.Root, Folder);
         string[] files;
         try { files = Directory.GetFiles(Folder); }
         catch (DirectoryNotFoundException) { yield break; }
         foreach (var slot in files.Select(Path.GetFileNameWithoutExtension).Distinct(StringComparer.OrdinalIgnoreCase))
-            yield return Inspect(slot!, observe);
+            yield return slot!;
     }
 
-    Result Inspect(string slot, Func<Entry, Permissions, SftpCreate.Confirmation> observe)
+    internal bool HasPending() => profile.Protocol == "SFTP" && Slots().Any();
+
+    // No server or stage reads while opening the dialog.
+    internal List<Result> Pending() => Slots().Select(slot => Inspect(slot, null)).ToList();
+
+    internal IEnumerable<Result> Review(Func<Entry, Permissions, SftpCreate.Confirmation> observe) =>
+        Slots().Select(slot => Inspect(slot, observe));
+
+    internal Result Query(Result selected, string secret, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (selected.Name == null || selected.Id == null) return selected with { Status = SftpCreate.Confirmation.Unverified };
+        return Inspect(Slot(selected.Name), (entry, access) =>
+            NewFileObservation.Query(plan, profile, secret, entry, access, token), selected, token);
+    }
+
+    internal bool Finish(Result selected, string secret, CancellationToken token) =>
+        FinishVerified(selected, (entry, access) =>
+            NewFileObservation.Query(plan, profile, secret, entry, access, token), token);
+
+    internal bool FinishVerified(Result selected, Func<Entry, Permissions, SftpCreate.Confirmation> observe,
+        CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        return selected is { Status: SftpCreate.Confirmation.Confirmed, Name: not null, Id: not null } &&
+            Inspect(Slot(selected.Name), observe, selected, token, finish: true).Status == SftpCreate.Confirmation.Confirmed;
+    }
+
+    string Completed(Guid id) => Path.Combine(Folder, "completed", id.ToString("N"));
+
+    FileStream OpenProof(string slot, Guid id)
+    {
+        try { return Open(slot + ".ready"); }
+        catch (FileNotFoundException)
+        {
+            // A crash after moving the proof leaves the request active. Check the
+            // exact archived proof and re-query the server before completing it.
+            return Open(Path.Combine(Completed(id), slot + ".ready"));
+        }
+    }
+
+    void Archive(string slot, Guid id, FileStream request, FileStream proof)
+    {
+        var destination = Completed(id);
+        RecoveryItem.CheckWorkPath(plan.Root, destination);
+        Directory.CreateDirectory(destination);
+        RecoveryItem.CheckWorkPath(plan.Root, destination);
+        var archivedProof = Path.Combine(destination, slot + ".ready");
+        var archivedRequest = Path.Combine(destination, slot + ".request");
+        // Serialize the two moves for this ID. The active request is moved last:
+        // CreateNew cannot claim the name while either operation remains unfinished.
+        using var gate = new FileStream(Path.Combine(destination, "closing"), FileMode.CreateNew,
+            FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+        var readyPath = proof.Name;
+        var requestPath = request.Name;
+        proof.Dispose();
+        if (readyPath != archivedProof) File.Move(readyPath, archivedProof);
+        request.Dispose();
+        File.Move(requestPath, archivedRequest);
+    }
+
+    Result Inspect(string slot, Func<Entry, Permissions, SftpCreate.Confirmation>? observe,
+        Result? selected = null, CancellationToken token = default, bool finish = false)
     {
         var pending = new Result(null, null, SftpCreate.Confirmation.Unverified);
         try
@@ -155,19 +219,33 @@ internal sealed class NewFileRequest(MountPlan plan, Profile profile)
             using var request = Open(slot + ".request");
             var entry = Read<Entry>(request);
             if (entry.Id == Guid.Empty || Slot(entry.Name) != slot) return pending;
+            if (selected != null && (selected.Id != entry.Id || selected.Name != entry.Name)) return pending;
             pending = pending with { Name = entry.Name, Id = entry.Id };
-            using var proof = Open(slot + ".ready");
+            if (observe == null) return pending;
+            using var proof = OpenProof(slot, entry.Id);
             var prepared = Read<Prepared>(proof);
             if (prepared.Request != entry ||
-                prepared.Access is not { Owner: >= 0, Group: >= 0, Mode: >= 0 and <= 511 } ||
-                Pin().Fingerprint != entry.Fingerprint) return pending;
+                prepared.Access is not { Owner: >= 0, Group: >= 0, Mode: >= 0 and <= 511 }) return pending;
+            if (Pin().Fingerprint != entry.Fingerprint)
+            {
+                if (selected != null) throw new MountPlan.ReadHostKeyFailure(true);
+                return pending;
+            }
             _ = SftpCreate.RelativePath(profile, entry.Name);
             var path = Path.Combine(state, "stage", entry.Name);
             RecoveryItem.CheckWorkPath(plan.Root, path);
             using var held = File.OpenRead(path);
-            if (Convert.ToHexString(SHA256.HashData(held)) != entry.Digest) return pending;
+            if (Convert.ToHexString(RecoveryItem.ReviewHash(held, token)) != entry.Digest) return pending;
+            token.ThrowIfCancellationRequested();
             var result = observe(entry, prepared.Access);
-            return Pin().Fingerprint == entry.Fingerprint ? pending with { Status = result } : pending;
+            token.ThrowIfCancellationRequested();
+            if (Pin().Fingerprint != entry.Fingerprint) return pending;
+            if (finish && result == SftpCreate.Confirmation.Confirmed) Archive(slot, entry.Id, request, proof);
+            return pending with { Status = result };
+        }
+        catch (Exception ex) when (selected != null && ex is MountPlan.ReadCredentialRejected or MountPlan.ReadHostKeyFailure)
+        {
+            throw;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException
             or JsonException or ArgumentException or FormatException or Renci.SshNet.Common.SshException

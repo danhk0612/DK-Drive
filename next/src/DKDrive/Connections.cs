@@ -216,7 +216,8 @@ sealed partial class MainWindow
 
     async void CheckLocalRecovery(Profile p, bool reconnect = false, string? failure = null)
     {
-        var root = (MountPlan.Default with { Root = store.Root }).WriteRoot(p);
+        var plan = MountPlan.Default with { Root = store.Root };
+        var root = plan.WriteRoot(p);
         if (!busy.Add(p.Id)) return;
         bool refresh = true;
         try
@@ -224,7 +225,7 @@ sealed partial class MainWindow
             refresh = reconnect || PendingCache.HasProfileCache(root);
             if (!refresh) return;
             int count = await Task.Run(() => PendingCache.CountPending(root));
-            if (count == 0)
+            if (count == 0 && !await Task.Run(() => new NewFileRequest(plan, p).HasPending()))
             {
                 review.Remove(p.Id);
                 if (failure != null) Notice(p, failure);
@@ -232,7 +233,7 @@ sealed partial class MainWindow
                 return;
             }
             review.Add(p.Id);
-            Notice(p, $"복구 확인 필요 · {count}개 전송 보류");
+            Notice(p, count == 0 ? "복구 확인 필요 · 신규 전송 요청" : $"복구 확인 필요 · {count}개 전송 보류");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -641,7 +642,7 @@ sealed partial class MainWindow
             {
                 var pending = automatic ? null : await Task.Run(() => PendingCache.ForReview(writeRoot, plan.CachePath(p)));
                 bool hasPending = pending != null ? pending.Count != 0 : await Task.Run(() => PendingCache.HasPending(writeRoot));
-                if (!hasPending)
+                if (!hasPending && !await Task.Run(() => new NewFileRequest(plan, p).HasPending()))
                 {
                     review.Remove(p.Id);
                     recoveryHold = false;
@@ -653,7 +654,7 @@ sealed partial class MainWindow
                 var policy = store.PendingAction(pending != null && Visible && WindowState != FormWindowState.Minimized,
                     requestedReview);
                 if (pending == null || policy == RecoveryPolicy.Hold) return;
-                if (policy == RecoveryPolicy.Copy)
+                if (policy == RecoveryPolicy.Copy && pending.Count > 0)
                 {
                     int failed = await Task.Run(() => PendingCache.PreserveCopies(pending, store.RecoveryRoot, p.Id));
                     if (failed == 0)

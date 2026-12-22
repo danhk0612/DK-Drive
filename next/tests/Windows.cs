@@ -602,6 +602,69 @@ public class WindowsTests
         await done.Task.WaitAsync(TimeSpan.FromSeconds(50));
     }
 
+    internal static async Task CheckRequestReview(Profile p, MountPlan plan, string secret, string? expected)
+    {
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var items = PendingCache.ForReview(plan.WriteRoot(p), plan.CachePath(p));
+                using var window = new RecoveryDialog(p, Path.Combine(plan.Root, "backup"), items, plan, secret);
+                Exception? failure = null;
+                window.Shown += async (_, _) =>
+                {
+                    RequestDialog? dialog = null;
+                    try
+                    {
+                        async Task Until(Func<bool> ready)
+                        {
+                            for (int i = 0; i < 200 && !ready(); i++) await Task.Delay(50);
+                            Assert.True(ready());
+                        }
+                        await Until(() => All(window).OfType<Button>().Any(b => b.Text == "전송 상태" && b.Visible && b.Enabled));
+                        var open = All(window).OfType<Button>().Single(b => b.Text == "전송 상태");
+                        Assert.True(window.ClientRectangle.Contains(open.Bounds));
+                        Assert.DoesNotContain(window.Controls.Cast<Control>(), c =>
+                            c != open && c.Visible && c.Bounds.IntersectsWith(open.Bounds));
+                        if (expected == null) return;
+                        window.BeginInvoke(open.PerformClick);
+                        await Until(() => window.OwnedForms.OfType<RequestDialog>().Any());
+                        dialog = Assert.Single(window.OwnedForms.OfType<RequestDialog>());
+                        var list = Assert.Single(All(dialog).OfType<ComboBox>());
+                        list.SelectedIndex = Enumerable.Range(0, list.Items.Count)
+                            .Single(i => list.Items[i]!.ToString()!.EndsWith("별도.txt", StringComparison.Ordinal));
+                        var query = All(dialog).OfType<Button>().Single(b => b.Text == "결과 조회");
+                        var finish = All(dialog).OfType<Button>().Single(b => b.Text == "확인 종료");
+                        var status = All(dialog).OfType<Label>().Single(b => b.AccessibleName == "전송 상태");
+                        Assert.False(finish.Enabled);
+                        query.PerformClick();
+                        await Until(() => query.Enabled && status.Text.Contains(expected));
+                        Assert.False(finish.Enabled);
+                        Assert.True(status.PreferredWidth <= status.Width);
+                        Assert.All(dialog.Controls.Cast<Control>(), c => Assert.True(dialog.ClientRectangle.Contains(c.Bounds)));
+                        list.SelectedIndex = 1 - list.SelectedIndex;
+                        Assert.Contains("미확인", status.Text);
+                        Assert.False(finish.Enabled);
+                    }
+                    catch (Exception ex) { failure = ex; }
+                    finally
+                    {
+                        dialog?.Close();
+                        window.Close();
+                    }
+                };
+                Application.Run(window);
+                if (failure != null) done.TrySetException(failure);
+                else done.TrySetResult();
+            }
+            catch (Exception ex) { done.TrySetException(ex); }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(40));
+    }
+
     internal static async Task CheckCredentialRetry(ProfileStore store, Profile p)
     {
         var done = new TaskCompletionSource();

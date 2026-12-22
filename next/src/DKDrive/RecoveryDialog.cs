@@ -384,12 +384,12 @@ sealed class RecoveryDialog : Window
             Tips.SetToolTip(result, result.Text);
             return true;
         }
-        string? RequestSecret(Profile p, string action)
+        string? RequestSecret(Profile p, string action, Form? owner = null)
         {
             // A running mount can report a rejection while this dialog or a file picker is open.
-            if (AuthenticationRejected || rejected?.Invoke() == true) return MainWindow.Prompt(p, this, action);
+            if (AuthenticationRejected || rejected?.Invoke() == true) return MainWindow.Prompt(p, owner ?? this, action);
             string value = supplied ?? p.Secret;
-            return value == "" && (p.Key == "" || supplied == null) ? MainWindow.Prompt(p, this, action) : value;
+            return value == "" && (p.Key == "" || supplied == null) ? MainWindow.Prompt(p, owner ?? this, action) : value;
         }
 #if WINFSP_DEV
         bool reviewExpired = false;
@@ -917,6 +917,62 @@ sealed class RecoveryDialog : Window
         result.Visible = allowComparison;
         compare.Visible = allowComparison && !emptyWork;
         Controls.AddRange([result, compare, note, serverCopy, footer]);
+        if (!working && profile is { Protocol: "SFTP" })
+        {
+            var requests = new NewFileRequest(plan, profile);
+            bool empty = items.Count == 0;
+            if (empty)
+            {
+                title.Text = "PC 저장본 없음";
+                hint.Text = "남아 있는 전송 요청을 확인하고 있습니다.";
+                list.Visible = detail.Visible = state.Visible = location.Visible = open.Visible = copy.Visible = false;
+                compare.Visible = result.Visible = false;
+                note.Top = 69;
+                MinimumSize = Size.Empty;
+                ClientSize = new(640, 178);
+                MinimumSize = Size;
+            }
+            Shown += async (_, _) =>
+            {
+                List<NewFileRequest.Result> pending;
+                try { pending = await Task.Run(() => requests.Pending()); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    if (!IsDisposed) hint.Text = "전송 요청을 읽지 못했습니다. 폴더 권한을 확인하고 다시 확인하세요.";
+                    return;
+                }
+                if (IsDisposed || !Visible) return;
+                if (pending.Count == 0)
+                {
+                    if (empty) hint.Text = "남아 있는 전송 요청이 없습니다.";
+                    return;
+                }
+                if (empty && !keyReview) hint.Text = "‘전송 상태’에서 남아 있는 요청을 확인하세요.";
+                var show = Btn("전송 상태");
+                show.SetBounds(title.Right - Px(118), Px(5), Px(118), Px(34));
+                show.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                show.Enabled = list.Enabled;
+                title.Width -= Px(128);
+                Controls.Add(show);
+                list.EnabledChanged += (_, _) => show.Enabled = list.Enabled;
+                show.Click += (_, _) =>
+                {
+                    using var dialog = new RequestDialog(requests, pending,
+                        owner => RequestSecret(profile, "조회", owner),
+                        () => AuthenticationRejected = true,
+                        error => HostKeyFailure = error, keyReview || HostKeyFailure != null);
+                    dialog.ShowDialog(this);
+                    if (pending.Count == 0)
+                    {
+                        show.Visible = false;
+                        title.Width += Px(128);
+                        if (empty) hint.Text = "남아 있는 전송 요청이 없습니다.";
+                        check.Select();
+                    }
+                    KeyBlocked();
+                };
+            };
+        }
         list.DataSource = items;
         // Native combo rows retain the text formatted before the initial DPI layout.
         Load += (_, _) => { if (DeviceDpi != 96) list.RefreshLabels(); };
