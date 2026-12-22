@@ -27,6 +27,12 @@ internal static class SftpCreate
     internal static bool ValidName(string name) => !MountPlan.AmbiguousWindowsName(name) &&
         ValidText(name) && Encoding.UTF8.GetByteCount(name) <= 255;
 
+    // Temporary uploads, probes and retained originals must never be selected
+    // as ordinary files, even if the server exposes hidden entries.
+    internal static bool Reserved(string name) => name.Split('/', '\\').Any(part =>
+        part.StartsWith(".dk-", StringComparison.OrdinalIgnoreCase) && part.Length >= 37 && part[36] == '.' &&
+        Guid.TryParseExact(part.AsSpan(4, 32), "N", out _));
+
     internal static string RelativePath(Profile p, string value)
     {
         MountPlan.ValidateEndpoint(p);
@@ -194,6 +200,7 @@ internal static class SftpCreate
         cancellation.ThrowIfCancellationRequested();
         if (p.ReadOnly || p.Id == Guid.Empty) throw new Rejected("새 파일·폴더 생성이 허용되지 않은 드라이브입니다.");
         string relative = RelativePath(p, value);
+        if (Reserved(relative)) throw new Rejected("DK-Drive 내부 파일 이름은 사용할 수 없습니다.");
         var pin = SavedKey(plan, p) ?? throw new MountPlan.ReadHostKeyFailure(false);
         string? requestedFolder = folder && allowIndependentFolder ? relative : null;
         CheckPending(plan, p, requestedFolder, cancellation);

@@ -269,15 +269,18 @@ sealed partial class MainWindow : Window
                 gear.AccessibleDescription = "연결을 해제한 후 설정을 변경하세요.";
             }
 #if WINFSP_DEV
-            if (!display.Busy && CanCreateFolder(p))
+            if (!display.Busy && CanManageServer(p))
             {
                 var menu = new ContextMenuStrip();
-                menu.Items.Add("서버에 새 폴더 만들기", null, (_, _) =>
-                    BeginInvoke(() => CreateFolder(p)));
-                menu.Opening += (_, e) => e.Cancel = busy.Contains(p.Id) || !CanCreateFolder(p);
+                if (!p.ReadOnly && !KeyPending(p))
+                    menu.Items.Add("서버에 새 폴더 만들기", null, (_, _) =>
+                        BeginInvoke(() => ManageServer(p, folder: true)));
+                menu.Items.Add(p.ReadOnly || KeyPending(p) ? "파일 작업 기록 및 사본 저장…" : "파일 이름 변경·이동·삭제 및 복원…", null, (_, _) =>
+                    BeginInvoke(() => ManageServer(p, folder: false)));
+                menu.Opening += (_, e) => e.Cancel = busy.Contains(p.Id) || !CanManageServer(p);
                 gear.ContextMenuStrip = menu;
                 gear.Disposed += (_, _) => menu.Dispose();
-                gear.AccessibleDescription = "서버에 새 폴더 만들기 · 우클릭 또는 Shift+F10";
+                gear.AccessibleDescription = "서버 파일 관리 및 작업 기록 · 우클릭 또는 Shift+F10";
                 Tips.SetToolTip(gear, gear.AccessibleDescription);
             }
 #endif
@@ -334,26 +337,43 @@ sealed partial class MainWindow : Window
     }
 
 #if WINFSP_DEV
-    bool CanCreateFolder(Profile p) =>
-        !preview && !quitting && !IsDisposed && p.Protocol == "SFTP" && !p.ReadOnly &&
-        profiles.Contains(p) && !online.Contains(p.Id) && !mounts.ContainsKey(p.Id) &&
-        !retryAt.ContainsKey(p.Id) && !pendingHostKeys.Contains(p.Id) && ActionText(p) != "지문 확인";
+    bool KeyPending(Profile p) => pendingHostKeys.Contains(p.Id) || ActionText(p) == "지문 확인";
 
-    void CreateFolder(Profile p)
+    bool CanManageServer(Profile p) =>
+        !preview && !quitting && !IsDisposed && p.Protocol == "SFTP" &&
+        profiles.Contains(p) && !online.Contains(p.Id) && !mounts.ContainsKey(p.Id) &&
+        !retryAt.ContainsKey(p.Id);
+
+    void ManageServer(Profile p, bool folder)
     {
-        if (!Enabled || !Visible || !CanCreateFolder(p) || !busy.Add(p.Id)) return;
+        if (!Enabled || !Visible || (folder && (p.ReadOnly || KeyPending(p))) || !CanManageServer(p) || !busy.Add(p.Id)) return;
         try
         {
             var plan = MountPlan.Default with { Root = store.Root, KnownHosts = ServerIdentity.TrustFile(store.Root, p) };
-            using var dialog = new CreateFolderDialog(plan, p, owner =>
-                rejectedCredentials.Contains(p.Id) || p.Secret.Length == 0 ? Prompt(p, owner, "만들기") : p.Secret);
-            dialog.ShowDialog(this);
-            if (dialog.HostKeyFailure is { } failure)
+            string? GetSecret(Form owner) => rejectedCredentials.Contains(p.Id) || p.Secret.Length == 0
+                ? Prompt(p, owner, folder ? "만들기" : "파일 관리") : p.Secret;
+            MountPlan.ReadHostKeyFailure? failure;
+            bool rejected;
+            if (folder)
+            {
+                using var dialog = new CreateFolderDialog(plan, p, GetSecret);
+                dialog.ShowDialog(this);
+                failure = dialog.HostKeyFailure;
+                rejected = dialog.AuthenticationRejected;
+            }
+            else
+            {
+                using var dialog = new FileActionDialog(plan, p, GetSecret, KeyPending(p));
+                dialog.ShowDialog(this);
+                failure = dialog.HostKeyFailure;
+                rejected = dialog.AuthenticationRejected;
+            }
+            if (failure != null)
             {
                 pendingHostKeys.Add(p.Id);
                 Notice(p, failure.Message);
             }
-            if (dialog.AuthenticationRejected)
+            else if (rejected)
             {
                 rejectedCredentials.Add(p.Id);
                 Notice(p, "인증 대기");

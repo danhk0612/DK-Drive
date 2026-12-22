@@ -377,7 +377,7 @@ record RecoveryItem(string PathOnDisk, string Name, bool Complete, string Reason
         await WriteVerified(source, await CheckedHash(source, cancellation), destination, destinationRoot, cancellation);
     }
 
-    internal static async Task WriteVerified(FileStream source, byte[] digest, string destination, string? managedRoot = null,
+    internal static async Task WriteVerified(Stream source, byte[] digest, string destination, string? managedRoot = null,
         CancellationToken cancellation = default, string? stagingDirectory = null)
     {
         cancellation.ThrowIfCancellationRequested();
@@ -390,7 +390,7 @@ record RecoveryItem(string PathOnDisk, string Name, bool Complete, string Reason
         {
             await using (copy)
             {
-                source.Position = 0;
+                if (source.Position != 0) source.Position = 0;
                 await source.CopyToAsync(copy, cancellation);
                 cancellation.ThrowIfCancellationRequested();
                 copy.Flush(flushToDisk: true);

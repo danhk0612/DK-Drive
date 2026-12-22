@@ -17,6 +17,8 @@ internal static class SftpSend
     static bool Send(MountPlan plan, Profile profile, string secret, RecoveryItem item,
         string destination, CancellationToken token, bool replace)
     {
+        if (SftpCreate.Reserved(item.Name) || SftpCreate.Reserved(destination))
+            throw new SftpCreate.Rejected("DK-Drive 내부 파일은 전송하거나 교체할 수 없습니다.");
         var store = new NewFileRequest(plan, profile);
         using var local = store.HoldCurrent(item, destination, token, replace);
         var pin = store.Pin();

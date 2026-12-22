@@ -78,7 +78,7 @@ internal static class SftpReplacement
         }, token);
     }
 
-    internal static bool SaveCandidate(Stream source, byte[] original, string destination,
+    internal static bool SaveCandidate(Stream source, byte[]? original, string destination,
         Func<byte[], bool> verify, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
@@ -90,7 +90,7 @@ internal static class SftpReplacement
         source.CopyToAsync(local, cancel).GetAwaiter().GetResult();
         local.Position = 0;
         var digest = RecoveryItem.ReviewHash(local, cancel);
-        if (digest.SequenceEqual(original) || !verify(digest)) return false;
+        if ((original != null && digest.SequenceEqual(original)) || !verify(digest)) return false;
         RecoveryItem.WriteVerified(local, digest, destination, root, cancel).GetAwaiter().GetResult();
         return true;
     }

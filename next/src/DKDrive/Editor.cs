@@ -202,7 +202,7 @@ sealed class Editor : Window
         var auto = Check("프로그램 시작 시 자동 연결", p.Auto);
 #if WINFSP_DEV
         var manualSend = Check("수동 서버 쓰기 허용", p.Protocol == "SFTP" && !invalidPort && !p.ReadOnly);
-        const string sendHint = "연결 해제 후 복구 확인에서 파일 전송 또는 조건부 교체를 선택합니다. 교체는 매번 별도로 확인합니다. 설정 버튼을 우클릭해 폴더를 만들 수 있습니다.";
+        const string sendHint = "연결 해제 후 복구 확인에서 파일 전송 또는 조건부 교체를 선택합니다. 설정 버튼 우클릭 또는 Shift+F10으로 폴더 생성과 파일 이동·삭제·복원 메뉴를 엽니다.";
         Tips.SetToolTip(manualSend, sendHint);
         manualSend.AccessibleDescription = sendHint;
 #endif
@@ -651,6 +651,7 @@ sealed class Editor : Window
             bool deleting = replacement == null;
             int pending = 0, copies = 0;
             bool requests = false;
+            bool actions = false;
             if (editPlan != null)
             {
                 checking = true;
@@ -663,7 +664,13 @@ sealed class Editor : Window
                 {
                     (pending, copies) = await Task.Run(() => editPlan.ReviewChange(existing, replacement));
                     if (replacement == null || editPlan.CachePath(existing) != editPlan.CachePath(replacement))
+                    {
                         requests = await Task.Run(() => new NewFileRequest(editPlan, existing).HasPending());
+#if WINFSP_DEV
+                        if (existing.Protocol == "SFTP")
+                            actions = await Task.Run(() => new SftpFileActions(editPlan, existing).HasHistory());
+#endif
+                    }
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                 {
@@ -683,12 +690,14 @@ sealed class Editor : Window
                 }
                 if (IsDisposed || !Visible || DialogResult != DialogResult.None) return false;
             }
-            if (!deleting && pending == 0 && copies == 0 && !requests) return true;
+            if (!deleting && pending == 0 && copies == 0 && !requests && !actions) return true;
             string message = deleting ? "이 PC에서 드라이브 등록을 삭제할까요?" : "드라이브의 접속 대상을 변경할까요?";
             if (pending + copies > 0)
                 message += $"\n\n미전송 또는 확인 필요 {pending}개 · 현재 작업 사본 {copies}개";
             if (requests)
                 message += "\n\n확인하지 않은 서버 전송 요청이 있습니다. 변경 후에는 이 등록에서 전송 결과를 조회할 수 없습니다. 취소한 뒤 ‘복구 확인 → 전송 상태’에서 먼저 조회하고 필요한 사본을 저장하세요.";
+            if (actions)
+                message += "\n\n서버 파일 관리 기록이 있습니다. 변경 후에는 이 등록에서 기록 조회와 복원이 불가능합니다. 먼저 설정 버튼 우클릭으로 필요한 파일을 복원하거나 PC에 저장하세요.";
             message += "\n서버 파일과 PC 저장본은 그대로 유지됩니다.";
             if (!deleting && pending > 0)
                 message += "\n미전송 파일은 새 대상에 보내지 않습니다. 드라이브의 ‘복구 확인’에서 확인하세요.";
