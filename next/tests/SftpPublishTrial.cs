@@ -96,7 +96,7 @@ internal sealed class SftpPublishTrial
         scratch = directory.TrimEnd('/') + "/.dk-" + id.ToString("N");
         if (newFile)
         {
-            if (client.Exists(target)) throw new IOException("이미 있는 서버 파일입니다.");
+            if (!Unchanged()) throw new IOException("이미 있는 서버 파일이거나 이름을 구분할 수 없습니다.");
         }
         else
         {
@@ -189,10 +189,14 @@ internal sealed class SftpPublishTrial
         // New files have no predecessor. Never restore or replay an interrupted upload.
         if (entry.NewFileAccess != null)
         {
-            if (client.Exists(backup) || !client.Exists(entry.Target)) return Review.Unverified;
-            if (!Matches(entry.Target, entry.Edited)) return Review.TargetChanged;
-            return client.Exists(upload) || client.Exists(backup) || !client.Exists(entry.Target)
-                ? Review.Unverified : Review.Published;
+            bool NamesIntact() => SftpCreate.CheckName(client, entry.Target, true) &&
+                !client.Exists(upload) && !client.Exists(backup) && client.Exists(entry.Target);
+            return SftpCreate.ConfirmNew(NamesIntact, () => Matches(entry.Target, entry.Edited)) switch
+            {
+                SftpCreate.Confirmation.Confirmed => Review.Published,
+                SftpCreate.Confirmation.Changed => Review.TargetChanged,
+                _ => Review.Unverified
+            };
         }
         return RecheckExisting(entry.Target, upload, backup, restore, client.Exists,
             path => Matches(path, entry.Original), path => Matches(path, entry.Edited),
@@ -268,7 +272,7 @@ internal sealed class SftpPublishTrial
         return SHA256.HashData(input).SequenceEqual(hash) && client.Exists(path) && ReadAccess(client, path) == expected;
     }
 
-    bool Unchanged() => baseline == null ? !client.Exists(target) :
+    bool Unchanged() => baseline == null ? !client.Exists(target) && SftpCreate.CheckName(client, target, false) :
         MatchesVersion(client, target, originalAccess, baseline);
 
     public bool Publish(string recoveryCopy, Action? beforeBackup = null, Action? beforeRename = null,
@@ -311,7 +315,8 @@ internal sealed class SftpPublishTrial
             if (prepared == null || !check.IsConnected) return false;
             bool OriginalIntact(string path) => MatchesVersion(client, path, originalAccess, baseline!);
             if (!TryPublishNames(target, Upload, Backup, baseline != null, client.Exists, OriginalIntact, UploadIntact,
-                (from, to) => client.RenameFile(from, to, false), beforeBackup, beforeRename)) return false;
+                (from, to) => client.RenameFile(from, to, false), beforeBackup, beforeRename,
+                () => SftpCreate.CheckName(client, target, false))) return false;
             return Journal != null &&
                 Recheck(check, target[..target.LastIndexOf('/')] + "/", Path.GetFileName(target), Journal) == Review.Published;
         }
@@ -320,7 +325,8 @@ internal sealed class SftpPublishTrial
 
     internal static bool TryPublishNames(string target, string upload, string backup, bool replace,
         Func<string, bool> exists, Func<string, bool> originalIntact, Func<bool> uploadIntact,
-        Action<string, string> rename, Action? beforeBackup, Action? beforeRename)
+        Action<string, string> rename, Action? beforeBackup, Action? beforeRename,
+        Func<bool>? newNameAvailable = null)
     {
         if (replace)
         {
@@ -335,6 +341,7 @@ internal sealed class SftpPublishTrial
         // Never use posix-rename here. A new arrival wins and both copies remain.
         beforeRename?.Invoke();
         if (!uploadIntact() || (replace && !originalIntact(backup))) return false;
+        if (!replace && newNameAvailable?.Invoke() != true) return false;
         if (!exists(upload) || exists(backup) != replace || exists(target)) return false;
         try { rename(upload, target); }
         catch (SshException) when (exists(target)) { return false; }

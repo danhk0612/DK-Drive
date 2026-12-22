@@ -516,7 +516,8 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
         }
         bool result = SftpPublishTrial.TryPublishNames("target", "upload", "backup", replace, files.ContainsKey,
             path => permissions && files.GetValueOrDefault(path) == "initial",
-            () => files.GetValueOrDefault("upload") == "pending", Rename, BeforeBackup, BeforeRename);
+            () => files.GetValueOrDefault("upload") == "pending", Rename, BeforeBackup, BeforeRename,
+            () => SftpCreate.NameMatches(files.Keys, "target", false));
         Assert.Equal(fault == "ok", result);
         bool moved = replace && fault is not ("unexpectedBackup" or "original" or "earlyUpload");
         Assert.Equal((moved ? 1 : 0) + (result ? 1 : 0), moves);

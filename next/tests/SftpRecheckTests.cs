@@ -4,6 +4,90 @@ using Review = DKDrive.SftpPublishTrial.Review;
 
 public class SftpRecheckTests
 {
+    [Fact]
+    public void NewNameRechecksAncestorsAfterListing()
+    {
+        foreach (string fault in new[] { "none", "before", "ancestor", "parent", "occupied" })
+        {
+            int scans = 0;
+            bool Check(string path)
+            {
+                if (fault == "before") return false;
+                if (scans == 0) return true;
+                return !(fault == "ancestor" && path == "/a" || fault == "parent" && path == "/a/b");
+            }
+            bool ok = SftpCreate.CheckDirectory("/a/b", Check, () =>
+            {
+                scans++;
+                return fault != "occupied";
+            });
+            Assert.Equal(fault == "none", ok);
+            Assert.Equal(fault == "before" ? 0 : 1, scans);
+        }
+        Assert.True(SftpCreate.CheckDirectory("/", _ => throw new InvalidOperationException(), () => true));
+    }
+
+    [Fact]
+    public void NewNameRequiresOneExactWindowsName()
+    {
+        const string name = "문서.txt";
+        Assert.True(SftpCreate.NameMatches([".", "..", "other"], name, false));
+        Assert.True(SftpCreate.NameMatches(["other", name], name, true));
+        Assert.False(SftpCreate.NameMatches([], name, true));
+        foreach (string alias in new[] { "문서.TXT", "문서.txt.", "문서.txt ", "문서.TXT. " })
+        {
+            Assert.False(SftpCreate.NameMatches([alias], name, false));
+            Assert.False(SftpCreate.NameMatches([alias], name, true));
+            Assert.False(SftpCreate.NameMatches([name, alias], name, true));
+        }
+        Assert.False(SftpCreate.NameMatches([name, name], name, true));
+        Assert.Throws<OperationCanceledException>(() => SftpCreate.NameMatches([], name, false, new(true)));
+    }
+
+    [Fact]
+    public void NewUploadRequiresTwoFreshReads()
+    {
+        foreach (string fault in new[] { "none", "bytes", "mode", "missing", "alias", "upload", "backup" })
+        {
+            var current = new FileVersion("pending");
+            var names = new List<string> { "target" };
+            int reads = 0;
+            var result = SftpCreate.ConfirmNew(
+                () => SftpCreate.NameMatches(names, "target", true) &&
+                    !names.Contains("upload") && !names.Contains("backup"),
+                () =>
+                {
+                    var opened = current;
+                    if (++reads == 1)
+                    {
+                        if (fault == "bytes") current = new("outside");
+                        if (fault == "mode") current = new("pending") { Mode = 384 };
+                        if (fault == "missing") names.Clear();
+                        if (fault == "alias") names.Add("Target");
+                    }
+                    else if (fault is "upload" or "backup") names.Add(fault);
+                    return opened is { Bytes: "pending", Mode: 420 };
+                });
+            Assert.Equal(fault switch
+            {
+                "none" => SftpCreate.Confirmation.Confirmed,
+                "bytes" or "mode" => SftpCreate.Confirmation.Changed,
+                _ => SftpCreate.Confirmation.Unverified
+            }, result);
+            Assert.Equal(fault is "missing" or "alias" ? 1 : 2, reads);
+        }
+    }
+
+    [Fact]
+    public void NewUploadStopsOnLateAlias()
+    {
+        var names = new List<string> { "upload" };
+        Assert.False(SftpPublishTrial.TryPublishNames("target", "upload", "backup", false, names.Contains,
+            _ => throw new InvalidOperationException(), () => true, (_, _) => throw new InvalidOperationException(),
+            null, () => names.Add("TARGET"), () => SftpCreate.NameMatches(names, "target", false)));
+        Assert.Equal(new[] { "upload", "TARGET" }, names);
+    }
+
     sealed class FileVersion(string bytes)
     {
         public string Bytes = bytes;

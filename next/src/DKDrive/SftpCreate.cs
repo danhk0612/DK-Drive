@@ -37,6 +37,75 @@ internal static class SftpCreate
         return path;
     }
 
+    // A case-sensitive server can expose two entries that Windows cannot distinguish.
+    // Compare the exact wire name as well. Never rewrite the requested path.
+    internal static bool NameMatches(IEnumerable<string> names, string leaf, bool present,
+        CancellationToken cancellation = default)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        bool found = false;
+        foreach (var name in names)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (!string.Equals(name.TrimEnd(' ', '.'), leaf, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!present || found || name != leaf) return false;
+            found = true;
+        }
+        cancellation.ThrowIfCancellationRequested();
+        return found == present;
+    }
+
+    internal static bool CheckName(SftpClient client, string target, bool present,
+        CancellationToken cancellation = default)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (!target.StartsWith('/') || !ValidFolder(target)) return false;
+        int slash = target.LastIndexOf('/');
+        string parent = slash == 0 ? "/" : target[..slash];
+        string leaf = target[(slash + 1)..];
+        if (!ValidName(leaf)) return false;
+        bool PlainDirectory(string path)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var entry = client.Get(path);
+            return entry.IsDirectory && !entry.IsSymbolicLink;
+        }
+        return CheckDirectory(parent, PlainDirectory, () =>
+            NameMatches(client.ListDirectory(parent).Select(file => file.Name), leaf, present, cancellation));
+    }
+
+    // Directory enumeration can outlive a change to the path that led to it.
+    internal static bool CheckDirectory(string parent, Func<string, bool> plainDirectory, Func<bool> inspect)
+    {
+        bool PlainParents()
+        {
+            string path = "";
+            foreach (string part in parent.Split('/', StringSplitOptions.RemoveEmptyEntries))
+            {
+                path += "/" + part;
+                if (!plainDirectory(path)) return false;
+            }
+            return true;
+        }
+        return PlainParents() && inspect() && PlainParents();
+    }
+
+    internal enum Confirmation { Unverified, Changed, Confirmed }
+
+    // A read handle can still refer to an old file after another client replaces its name.
+    // Each call to matches must reopen the path. This is an observation, not a lock.
+    internal static Confirmation ConfirmNew(Func<bool> namesIntact, Func<bool> matches)
+    {
+        if (!namesIntact()) return Confirmation.Unverified;
+        for (int i = 0; i < 2; i++)
+        {
+            bool same = matches();
+            if (!namesIntact()) return Confirmation.Unverified;
+            if (!same) return Confirmation.Changed;
+        }
+        return Confirmation.Confirmed;
+    }
+
     static PrivateKeyFile? OpenKey(string path, string secret)
     {
         if (path.Length == 0) return null;
@@ -98,24 +167,13 @@ internal static class SftpCreate
             };
             client.Connect();
             cancellation.ThrowIfCancellationRequested();
-            string parent = p.Folder.StartsWith('/') ? "/" : client.WorkingDirectory;
-            string Child(string name) => parent.TrimEnd('/') + "/" + name;
-            var parts = relative.Split('/');
-            foreach (string part in p.Folder.Split('/', StringSplitOptions.RemoveEmptyEntries).Concat(parts.SkipLast(1)))
-            {
-                cancellation.ThrowIfCancellationRequested();
-                parent = Child(part);
-                var entry = client.Get(parent);
-                if (entry.IsSymbolicLink || !entry.IsDirectory)
-                    throw new Rejected("일반 폴더 안에서만 새 항목을 만들 수 있습니다.");
-            }
-            string leaf = parts[^1], target = Child(leaf);
-            foreach (var file in client.ListDirectory(parent))
-            {
-                cancellation.ThrowIfCancellationRequested();
-                if (string.Equals(file.Name, leaf, StringComparison.OrdinalIgnoreCase))
-                    throw new Rejected("같은 이름의 항목이 있습니다. 다른 이름을 선택하세요.");
-            }
+            string working = p.Folder.StartsWith('/') ? "/" : client.WorkingDirectory;
+            string parent = working.TrimEnd('/');
+            foreach (string part in p.Folder.Split('/', StringSplitOptions.RemoveEmptyEntries))
+                parent += "/" + part;
+            string target = parent + "/" + relative;
+            if (!CheckName(client, target, false, cancellation))
+                throw new Rejected("같은 이름의 항목이 있거나 상위 폴더를 확인할 수 없습니다.");
             // Login and directory enumeration can outlive the original local checks.
             cancellation.ThrowIfCancellationRequested();
             CheckPending(plan, p);
@@ -132,9 +190,15 @@ internal static class SftpCreate
             // An idempotent MKDIR cannot establish which client created the directory.
             client.Disconnect();
             client.Connect();
-            var found = client.Get(target);
-            if (found.IsSymbolicLink || (folder ? !found.IsDirectory : !found.IsRegularFile || found.Length != 0))
-                throw new IOException("서버에 요청한 형식과 다른 항목이 있습니다. 직접 확인하세요.");
+            bool NamesIntact() => (p.Folder.StartsWith('/') || client.WorkingDirectory == working) &&
+                CheckName(client, target, true);
+            bool Matches()
+            {
+                var found = client.Get(target);
+                return !found.IsSymbolicLink && (folder ? found.IsDirectory : found.IsRegularFile && found.Length == 0);
+            }
+            if (ConfirmNew(NamesIntact, Matches) != Confirmation.Confirmed)
+                throw new IOException("생성한 이름과 형식을 확인할 수 없습니다.");
         }
         catch (Exception) when (trustFailure != null)
         {
