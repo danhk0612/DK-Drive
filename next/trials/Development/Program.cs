@@ -65,7 +65,29 @@ static void CheckInterruptedSave(string mode)
                 File.ReadAllBytes(receipts.Record("report.txt")).SequenceEqual(original) &&
                 File.ReadAllBytes(receipts.Record("draft.tmp")).SequenceEqual(replacement),
                 "rejected open changed a file or recovery record");
-            Console.WriteLine("PASS replace guard rejects dangerous opens and preserves both files and receipts");
+            fs.ReleaseReads();
+            var restored = new PcDrive.EditVolume(stage, history, new Receipts(state, profile.Id), _ => [],
+                (_, _, _) => throw new IOException("unexpected download after restart"), profile)
+                { ReportChanges = _ => { } };
+            restored.RestoreLocal(Review());
+            restored.LoadRoot();
+            foreach (var (name, expected) in new[] { (path, 77), (draft, 88) })
+            {
+                Check(restored.Open(name, 0, 1, out var savedNode, out var savedFile, out _, out _) == 0,
+                    "restart failed to reopen " + name);
+                try
+                {
+                    var stream = (Stream)savedFile;
+                    Check(stream.ReadByte() == expected && stream.ReadByte() == -1, "restart content mismatch");
+                }
+                finally { restored.Close(savedNode, savedFile); }
+            }
+            Check(restored.BeginStop() && Review().Count == 2 &&
+                File.ReadAllBytes(receipts.Record("report.txt")).SequenceEqual(original) &&
+                File.ReadAllBytes(receipts.Record("draft.tmp")).SequenceEqual(replacement),
+                "restart changed recovery records");
+            restored.ReleaseReads();
+            Console.WriteLine("PASS replace guard preserves both versions and receipts across volume restart");
             return;
         }
         if (mode == "renamed")
@@ -459,6 +481,11 @@ static async Task CheckOverlappingReads(bool obsolete)
     finally { temp.Delete(true); }
 }
 
+if (args.Length != 0 && args[0] == "--vm-replace")
+{
+    Environment.ExitCode = ReplaceChecks.Run(args);
+    return;
+}
 if (args.Length != 0 && args[0] is "--soak" or "--soak-reuse")
 {
     int changes = 2000;
