@@ -1,4 +1,3 @@
-#if WINFSP_DEV
 namespace DKDrive;
 
 sealed class SendAsDialog : Window
@@ -142,4 +141,3 @@ sealed class SendAsDialog : Window
         };
     }
 }
-#endif

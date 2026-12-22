@@ -9,7 +9,6 @@ sealed class RecoveryChanged() : IOException("PC 저장본이 변경되었습니
 
 record RecoveryItem(string PathOnDisk, string Name, bool Complete, string Reason)
 {
-#if WINFSP_DEV
     // History belongs to a path, not necessarily the same document. Keep these
     // candidates outside pending items, comparison, and resume decisions.
     internal (long Length, DateTime Modified)? HistoryStamp { get; init; }
@@ -73,7 +72,6 @@ record RecoveryItem(string PathOnDisk, string Name, bool Complete, string Reason
                 PendingGroup = $"{index + 1}. {file.LastWriteTime:yyyy-MM-dd HH:mm:ss} · {file.Length:N0} 바이트"
             }).ToList();
     }
-#endif
 
     internal bool EmptyFolder { get; init; }
     internal bool PreviousEdit { get; init; }

@@ -12,7 +12,7 @@ record Performance(bool Network, string Cache, int SizeGB, int Hours, int WriteB
         // A full cache can combine old and new ranges of the same file.
         // With writes caching, a stale listing can truncate a reopened growing file.
         // The PC overlay checks the downloaded length and uses this interval for polling.
-#if WINFSP_DEV
+#if DK_DEVELOPMENT
         bool pc = !dav;
 #else
         const bool pc = false;

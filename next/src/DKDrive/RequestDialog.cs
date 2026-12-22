@@ -49,11 +49,9 @@ sealed class RequestDialog : Window
             foreach (var button in new[] { query, save, finish, close }) button.Top += extra;
             Controls.Add(backup);
         }
-#if WINFSP_DEV
         var recover = Btn("백업 복원…");
         recover.SetBounds(420, 201, 164, 36);
         if (extra != 0) Controls.Add(recover);
-#endif
         CancelButton = close;
 
         CancellationTokenSource? busy = null;
@@ -66,13 +64,11 @@ sealed class RequestDialog : Window
             bool originalPresent = selected?.Status == SftpCreate.Confirmation.OriginalPresent;
             finish.Text = originalPresent ? "미반영 종료" : "확인 종료";
             finish.Enabled = query.Enabled && (originalPresent || selected?.Status == SftpCreate.Confirmation.Confirmed);
-#if WINFSP_DEV
             bool changed = selected?.Status == SftpCreate.Confirmation.BackupChanged;
             recover.Visible = selected?.Replacement == true;
             recover.Text = changed ? "변경본 PC 저장…" : "백업 복원…";
             recover.Enabled = query.Enabled && selected?.Replacement == true &&
                 (changed || (allowRestore && selected.Status == SftpCreate.Confirmation.RestoreAvailable));
-#endif
             close.Text = busy == null ? "닫기" : "취소";
         }
         void SelectRequest()
@@ -106,9 +102,7 @@ sealed class RequestDialog : Window
         query.Click += async (_, _) => await Run(false, false);
         finish.Click += async (_, _) => await Run(true, false);
         save.Click += async (_, _) => await Run(false, true);
-#if WINFSP_DEV
         recover.Click += async (_, _) => await Run(false, false, true);
-#endif
         close.Click += (_, _) => Close();
         FormClosing += (_, e) =>
         {
@@ -158,14 +152,12 @@ sealed class RequestDialog : Window
             status.Text = export ? "요청 당시 내용과 대조하고 있습니다." : "서버 파일을 확인하고 있습니다.";
             try
             {
-#if WINFSP_DEV
                 if (saveBackup)
                 {
                     await Task.Run(() => store.ExportChangedBackup(item, secret!, destination!, cancel.Token), cancel.Token);
                     status.Text = "변경된 서버 백업을 PC에 저장했습니다. 두 파일을 비교하세요.";
                 }
                 else
-#endif
                 if (destination != null)
                 {
                     await Task.Run(() => store.RecoverLocal(item, destination, cancel.Token), cancel.Token);
@@ -191,9 +183,7 @@ sealed class RequestDialog : Window
                 else
                 {
                     selected = await Task.Run(() =>
-#if WINFSP_DEV
                         recovery ? store.Restore(item, secret!, cancel.Token) :
-#endif
                         store.Query(item, secret!, cancel.Token), cancel.Token);
                     status.Text = selected.Id == null ? "요청 기록이 바뀌었습니다. 복구 창에서 다시 확인하세요." : selected.Status switch
                     {

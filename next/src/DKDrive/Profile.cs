@@ -25,6 +25,18 @@ record Profile
     public string Cache { get; init; } = "full";
     public bool Auto { get; init; } = false;
     public bool ReadOnly { get; init; } = true;
+    // Older product registrations were read-only. Development registrations
+    // already allowed local edits, even when server writes were disabled.
+#if DK_DEVELOPMENT
+    public bool PcEditing { get; init; } = true;
+#else
+    public bool PcEditing { get; init; }
+#endif
+    public bool ExplorerWrites { get; init; }
+    internal bool LocalReadOnly => Protocol != "SFTP" || ReadOnly && !PcEditing;
+    internal bool WritesOnConnect => Protocol == "SFTP" && !ReadOnly && ExplorerWrites;
+    internal bool AllowExplorerWrites(bool requested, bool automatic, bool checkingKey, bool recovering) =>
+        requested && Protocol == "SFTP" && !ReadOnly && !automatic && !checkingKey && !recovering;
     public bool Https { get; init; } = true;
     public bool Network { get; init; } = true;
     public int Port { get; init; } = 22;

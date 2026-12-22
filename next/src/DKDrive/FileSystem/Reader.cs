@@ -1,3 +1,4 @@
+#nullable disable
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
@@ -10,15 +11,17 @@ using System.Text;
 
 // Keep the SFTP backend alive between Windows directory callbacks.
 // This private read-only HTTP endpoint never receives the SFTP password.
-sealed class Reader(int port, string token) : IDisposable
+sealed class Reader(int port) : IDisposable
 {
     readonly HttpClient http = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
     {
         BaseAddress = new Uri($"http://127.0.0.1:{port}/"),
         Timeout = TimeSpan.FromSeconds(10)
     };
+#if DK_DEVELOPMENT
+    readonly string token;
+    internal Reader(int port, string token) : this(port) => this.token = token;
     static readonly XNamespace Dav = "DAV:";
-    internal bool VerifyDownloads { get; init; }
 
     HttpResponseMessage Request(string relative, bool directory)
     {
@@ -68,6 +71,8 @@ sealed class Reader(int port, string token) : IDisposable
         return result.ToArray();
     }
 
+#endif
+    internal bool VerifyDownloads { get; init; }
     // Query the running rclone process with its fixed, authenticated remote.
     // Only direct children may enter the WinFsp directory view.
     public Entry[] ListRemote(string relative, string fs, int control, string secret, CancellationToken cancel = default)
@@ -117,12 +122,14 @@ sealed class Reader(int port, string token) : IDisposable
     internal class RevisionChanged() : IOException("Server file changed during read");
     internal sealed class LengthChanged() : RevisionChanged;
 
+#if DK_DEVELOPMENT
     public string Fetch(string relative, string path, long expected)
     {
         using var response = Request(relative, false);
         return Save(response, path, expected);
     }
 
+#endif
     // Read one object using the same pinned remote as operations/list. The
     // remote selector never comes from a Windows file name.
     public string FetchRemote(string relative, string path, long expected, string fs, int control, string secret, CancellationToken cancel = default)
@@ -258,6 +265,7 @@ sealed class Reader(int port, string token) : IDisposable
         }
     }
 
+#if DK_DEVELOPMENT
     public void Invalidate(string parent, int control, string secret)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{control}/vfs/forget");
@@ -269,5 +277,6 @@ sealed class Reader(int port, string token) : IDisposable
         if (!obj.RootElement.TryGetProperty("forgotten", out var forgotten) || forgotten.ValueKind != System.Text.Json.JsonValueKind.Array || parent != null && forgotten.GetArrayLength() == 0)
             throw new IOException("Listing invalidation not confirmed");
     }
+#endif
     public void Dispose() => http.Dispose();
 }

@@ -8,7 +8,7 @@ namespace DKDrive;
 sealed class ProfileStore(string root)
 {
     public static readonly string Home = Path.Combine(
-#if WINFSP_DEV
+#if DK_DEVELOPMENT
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DK-Drive", "Next-Development");
 #else
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DK-Drive", "Next");

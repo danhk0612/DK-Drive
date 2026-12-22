@@ -6,10 +6,16 @@ static class Program
     static void Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
+#if !DK_DEVELOPMENT
+        // Older preview shortcuts must never open real profiles or auto-connect.
+        if (args.Contains("--preview", StringComparer.OrdinalIgnoreCase)) return;
+        if (!BetaRuntime.Ready()) return;
+#endif
+#if DK_DEVELOPMENT
         bool preview = args.Contains("--preview");
-#if WINFSP_DEV
         const string prefix = @"Local\DK-Drive-Next-Development-";
 #else
+        const bool preview = false;
         const string prefix = @"Local\DK-Drive-Next-";
 #endif
         using var mutex = new Mutex(true, prefix + (preview ? "preview" : "app"), out bool first);
@@ -54,9 +60,10 @@ sealed partial class MainWindow : Window
         this.preview = preview;
         profiles = preview ? Profile.Examples() : store.Load();
         if (preview) online.UnionWith(profiles.Where(p => p.Drive is "Z:" or "Y:" or "W:").Select(p => p.Id));
-        Text = "DK-Drive";
-#if WINFSP_DEV
-        Text = "DK-Drive · 개발판 · SFTP 기본 저장 위치는 PC";
+#if DK_DEVELOPMENT
+        Text = "DK-Drive · 개발판";
+#else
+        Text = "DK-Drive · 베타";
 #endif
         ClientSize = new(805, 433);
         MinimumSize = new(640, 300);
@@ -225,6 +232,8 @@ sealed partial class MainWindow : Window
             bool on = online.Contains(p.Id);
             bool unconfirmed = !on && mounts.ContainsKey(p.Id);
             var label = on || unconfirmed ? "연결 끊기" : ActionText(p);
+            bool writeConnection = p.WritesOnConnect && label is "연결" or "다시 연결";
+            if (writeConnection) label = "쓰기 연결";
             var display = new RowState(p, on, busy.Contains(p.Id), label, notices.GetValueOrDefault(p.Id), DeviceDpi);
             if (previous.Remove(p.Id, out var old))
             {
@@ -244,7 +253,7 @@ sealed partial class MainWindow : Window
             badge.Font = small;
             badge.BackColor = Gray(57);
             badge.TextAlign = ContentAlignment.MiddleCenter;
-            var action = Btn(label, (_, _) => Toggle(p));
+            var action = Btn(label, (_, _) => Toggle(p, explorerWrites: writeConnection));
             if (display.Busy)
             {
                 action.Text = display.Notice switch
@@ -268,7 +277,6 @@ sealed partial class MainWindow : Window
                 gear.Enabled = false;
                 gear.AccessibleDescription = "연결을 해제한 후 설정을 변경하세요.";
             }
-#if WINFSP_DEV
             if (!display.Busy && mounts.TryGetValue(p.Id, out var session) && session.CanCancelWrites)
             {
                 const string hint = "우클릭 또는 Shift+F10으로 이번 연결의 서버 반영을 중지합니다.";
@@ -285,8 +293,12 @@ sealed partial class MainWindow : Window
                 var menu = new ContextMenuStrip();
                 if (!p.ReadOnly && !KeyPending(p))
                 {
-                    menu.Items.Add("탐색기 서버 반영으로 연결…", null, (_, _) =>
-                        BeginInvoke(() => ConnectExplorer(p)));
+                    if (p.WritesOnConnect)
+                        menu.Items.Add("이번 연결만 PC 편집", null, (_, _) =>
+                            BeginInvoke(() => { if (CanManageServer(p) && !KeyPending(p)) Toggle(p); }));
+                    else
+                        menu.Items.Add("탐색기 서버 반영으로 연결…", null, (_, _) =>
+                            BeginInvoke(() => ConnectExplorer(p)));
                     menu.Items.Add("서버에 새 폴더 만들기", null, (_, _) =>
                         BeginInvoke(() => ManageServer(p, folder: true)));
                 }
@@ -298,7 +310,6 @@ sealed partial class MainWindow : Window
                 gear.AccessibleDescription = "서버 파일 관리 및 작업 기록 · 우클릭 또는 Shift+F10";
                 Tips.SetToolTip(gear, gear.AccessibleDescription);
             }
-#endif
             var state = new Panel
             {
                 AccessibleName = p.Drive + (on ? " 연결됨" : unconfirmed ? " 서버 연결 미확인" : " 연결 안 됨"),
@@ -351,7 +362,6 @@ sealed partial class MainWindow : Window
         count.Text = $"전체 {profiles.Count}개 · 연결됨 {online.Count}개";
     }
 
-#if WINFSP_DEV
     bool KeyPending(Profile p) => pendingHostKeys.Contains(p.Id) || ActionText(p) == "지문 확인";
 
     bool CanManageServer(Profile p) =>
@@ -432,7 +442,6 @@ sealed partial class MainWindow : Window
             if (!IsDisposed && !quitting) Render();
         }
     }
-#endif
 
     async void Edit(Profile? p)
     {
@@ -500,7 +509,7 @@ sealed partial class MainWindow : Window
         }
         if (dialog.Remove) online.Remove(dialog.Result.Id);
         Render();
-        if (dialog.Connect) Toggle(saved, dialog.Secret);
+        if (dialog.Connect) Toggle(saved, dialog.Secret, explorerWrites: saved.WritesOnConnect);
         else if (!preview && !dialog.Remove) CheckLocalRecovery(saved);
     }
 }

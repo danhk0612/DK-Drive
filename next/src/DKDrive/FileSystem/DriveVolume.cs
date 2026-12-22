@@ -1,3 +1,4 @@
+#nullable disable
 using Fsp;
 using Microsoft.Win32.SafeHandles;
 using Info = Fsp.Interop.FileInfo;
@@ -8,7 +9,7 @@ using System.Runtime.InteropServices;
 using DKDrive;
 
 // Server publication is an opt-in responsibility of the development host.
-class TrialDrive(string stage, string prefix, string history, Receipts receipts,
+class DriveVolume(string stage, string prefix, string history, Receipts receipts,
     Func<string, Entry[]> list, Func<string, long, Downloaded> fetch, Action<string> mkdir, Action invalidate,
     long lifetimeMs, long historyLimit, bool readOnly = false) : FileSystemBase
 {
@@ -22,9 +23,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         public bool Directory = directory;
         public ulong LastWrite;
         public SaveState Save;
-#if WINFSP_DEV
         public bool WriteFailed;
-#endif
         public bool Dirty => Save == SaveState.Dirty;
         public long FlushedLength;
         public void Changed(FileStream writer)
@@ -170,7 +169,9 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     protected virtual bool DiskReadActive => false;
     internal Func<long> AvailableSpace { get; init; } = () => new DriveInfo(Path.GetPathRoot(stage)).AvailableFreeSpace;
     internal Func<long> HistorySpace { get; init; } = () => new DriveInfo(Path.GetPathRoot(history)).AvailableFreeSpace;
+#if DK_DEVELOPMENT
     internal Action BeforeHistoryFlush { get; init; }
+#endif
     // Only the development mount has a shared disk budget. Keep pending edits
     // outside it so reducing the limit never makes recovery inaccessible.
     internal long CacheLimit { get; init; } = long.MaxValue;
@@ -203,7 +204,9 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     }
 
     enum Removal { Retry, Keep, Removed }
+#if DK_DEVELOPMENT
     internal Action<string> BeforeRemoveRead { get; init; }
+#endif
     long reclaimPass;
     protected void BeginReclaim() => reclaimPass++;
 
@@ -221,7 +224,9 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     // could have been reused. Even before the first cleanup the bytes may change.
     Removal RemoveFile(string path, FileId? id, string hash, bool retry, bool outsideGate)
     {
+#if DK_DEVELOPMENT
         BeforeRemoveRead?.Invoke(path);
+#endif
         try
         {
             RecoveryItem.CheckWorkPath(cacheRoot, path);
@@ -601,7 +606,6 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     }
     public volatile bool Failed;
     protected virtual void Staged() { }
-#if WINFSP_DEV
     protected virtual void Saved(object node, string name, byte[] digest, bool eligible) { }
     protected void RetireReceipt(string name) => receipts.BeginEdit(name);
 
@@ -662,7 +666,6 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         }
         Staged();
     }
-#endif
     internal void LoadRoot()
     {
         Load("");
@@ -815,7 +818,6 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             children.TrimExcess();
     }
 
-#if WINFSP_DEV
     protected long ListingGeneration => generationId;
     protected void BeginWatch()
     {
@@ -844,7 +846,6 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
 
     protected Entry[] FetchWatch(string dir) => list(dir);
     protected void ApplyWatch(string dir, Entry[] listing) => Load(dir, listing);
-#endif
 
     protected void ListingFailed()
     {
@@ -1611,7 +1612,9 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             // Only this newly created file is disposable until the snapshot is durable.
             Reader.SetTemporary(copy, true);
             source.CopyTo(copy);
+#if DK_DEVELOPMENT
             BeforeHistoryFlush?.Invoke();
+#endif
             copy.Flush(true);
             Reader.SetTemporary(copy, false);
         }
@@ -1643,7 +1646,6 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
-#if WINFSP_DEV
     internal static bool ArchiveVerified(FileStream held, string source, byte[] digest, string archive, CancellationToken token)
     {
         using var current = new FileInfo(source).Create(FileMode.Open, FileSystemRights.Read | FileSystemRights.Delete,
@@ -1653,7 +1655,6 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         token.ThrowIfCancellationRequested();
         return RenameCompared(current, archive);
     }
-#endif
     static bool RenameCompared(FileStream cached, string path)
     {
         // This Win32 call receives the name verbatim, without File.Move's
@@ -1826,18 +1827,14 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         // A failed commit must not be retried by a no-op open or a rename.
         node.Save = SaveState.Unconfirmed;
         var digest = SealReceipt(node.Name, file, OriginParent(node.Name)?.Files.GetValueOrDefault(node.Name), node.EditBase);
-#if WINFSP_DEV
         if (node.WriteFailed || !node.Linked)
         {
             RetireReceipt(node.Name);
             return;
         }
-#endif
         if (node.Writers.ContainsKey(file)) node.Writers[file] = false;
         node.Save = SaveState.Clean;
-#if WINFSP_DEV
         Saved(node, node.Name, digest, localOnly.Contains(node.Name) || node.EditBase != null);
-#endif
     }
     public override int CanDelete(object n, object d, string name) => STATUS_ACCESS_DENIED;
     void ReleasePreview(Node node)
@@ -1855,13 +1852,11 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         var node = (Node)n;
         if (d is not FileStream f || !node.Writers.Remove(f)) return;
         ReleasePreview(node);
-#if WINFSP_DEV
         if (node.WriteFailed && node.Linked && node.Dirty)
         {
             node.Save = SaveState.Unconfirmed;
             return;
         }
-#endif
         if (node.Writers.Count == 0 && node.Linked && node.Dirty) Seal(node, f);
     }
     public override void Close(object n, object d)

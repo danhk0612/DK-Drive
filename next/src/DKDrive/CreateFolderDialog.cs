@@ -1,4 +1,3 @@
-#if WINFSP_DEV
 namespace DKDrive;
 
 sealed class CreateFolderDialog : Window
@@ -94,4 +93,3 @@ sealed class CreateFolderDialog : Window
         };
     }
 }
-#endif

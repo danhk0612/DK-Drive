@@ -77,8 +77,8 @@ sealed partial class PcDrive : IDisposable
     public string Status => volume?.ExplorerStatus ?? (volume?.Failed == true ? "PC 저장 상태 확인 필요 · 서버 미전송"
         : volume?.LastSpaceIssue switch
         {
-            TrialDrive.SpaceIssue.Cache => CacheWarning,
-            TrialDrive.SpaceIssue.Disk => DiskWarning,
+            DriveVolume.SpaceIssue.Cache => CacheWarning,
+            DriveVolume.SpaceIssue.Disk => DiskWarning,
             _ => (volume?.Edited == true ? "PC 편집본 있음 · 서버 미전송" : IdleStatus) +
                 (notifications?.Warning ?? "")
         });
@@ -161,7 +161,7 @@ sealed partial class PcDrive : IDisposable
         var stage = Area("stage");
         var history = Area("history");
         Area("receipts");
-        reader = new Reader(control, token) { VerifyDownloads = true };
+        reader = new Reader(control) { VerifyDownloads = true };
         HttpRequestException? rootFailure = null;
         Entry[] List(string dir) => Read(cancel =>
         {
@@ -172,7 +172,7 @@ sealed partial class PcDrive : IDisposable
                 throw;
             }
         });
-        Downloaded Fetch(string name, long size, CancellationToken refresh) => Read(cancel =>
+        Downloaded? Fetch(string name, long size, CancellationToken refresh) => Read(cancel =>
         {
             string path = Receipts.Child(reads, Guid.NewGuid().ToString("N"));
             using var linked = refresh.CanBeCanceled
@@ -520,7 +520,7 @@ sealed partial class PcDrive : IDisposable
     }
 
     internal sealed partial class EditVolume(string stage, string history, Receipts receipts, Func<string, Entry[]> list,
-        Func<string, long, CancellationToken, Downloaded> fetch, Profile p) : TrialDrive(stage, "", history, receipts, list,
+        Func<string, long, CancellationToken, Downloaded?> fetch, Profile p) : DriveVolume(stage, "", history, receipts, list,
             (name, size) => fetch(name, size, CancellationToken.None),
             _ => throw new IOException("PC 편집 연결에서 서버 폴더 생성은 지원하지 않습니다."),
             () => { }, p.DirTime * 1000L, (long)p.SizeGB << 30)
@@ -697,12 +697,18 @@ sealed partial class PcDrive : IDisposable
         protected override bool DiskReadActive => downloading || copying != 0 || cleaning;
         protected override void RetireListingRead(string path) => retired.Enqueue(path);
 
+#if DK_DEVELOPMENT
         internal Action? BeforeRetiredHash { get; init; }
+#endif
+#if DK_DEVELOPMENT
         internal Action<string, uint, uint, int>? TraceOpen { get; init; }
+#endif
         protected override bool VerifyRetired(FileStream file, string expected) =>
             VerifyOutsideGate(() =>
             {
+#if DK_DEVELOPMENT
                 BeforeRetiredHash?.Invoke();
+#endif
                 return base.VerifyRetired(file, expected);
             });
 
@@ -735,7 +741,9 @@ sealed partial class PcDrive : IDisposable
             Monitor.Exit(gate);
             try
             {
+#if DK_DEVELOPMENT
                 BeforeRetiredHash?.Invoke();
+#endif
                 work();
             }
             finally
@@ -795,7 +803,7 @@ sealed partial class PcDrive : IDisposable
             return valid;
         }
 
-        protected override Downloaded ReadDisk(string name, long size, int copies, Func<bool> needed)
+        protected override Downloaded? ReadDisk(string name, long size, int copies, Func<bool> needed)
         {
             opening++;
             try
@@ -818,7 +826,7 @@ sealed partial class PcDrive : IDisposable
                 DownloadingBytes = checked(Charge(size) * copies);
                 downloading = true;
                 Monitor.Exit(gate);
-                Downloaded copy;
+                Downloaded? copy;
                 try { copy = fetch(name, size, refresh); }
                 finally
                 {
@@ -1052,7 +1060,7 @@ sealed partial class PcDrive : IDisposable
         }
 
         readonly HashSet<string> preparing = new(StringComparer.OrdinalIgnoreCase);
-        public override int Open(string raw, uint opts, uint access, out object n, out object d, out Info info, out string normal)
+        public override int Open(string raw, uint opts, uint access, out object? n, out object? d, out Info info, out string? normal)
         {
             lock (gate)
             {
@@ -1071,7 +1079,9 @@ sealed partial class PcDrive : IDisposable
                     ((opts & openReparsePoint) != 0 && (access & deleteAndWrite) == deleteAndWrite) ||
                     (opts == retryOptions && access == retryRights))
                 {
+#if DK_DEVELOPMENT
                     TraceOpen?.Invoke(raw, opts, access, STATUS_ACCESS_DENIED);
+#endif
                     n = d = normal = null; info = default; return STATUS_ACCESS_DENIED;
                 }
                 // Two write opens of the same file must share one verified preview.
@@ -1098,7 +1108,9 @@ sealed partial class PcDrive : IDisposable
                         Monitor.PulseAll(gate);
                     }
                 }
+#if DK_DEVELOPMENT
                 TraceOpen?.Invoke(raw, opts, access, status);
+#endif
                 if (status == 0 && d == null && (access & 1) != 0)
                 {
                     // FILE_LIST_DIRECTORY is also requested by directory watchers.
@@ -1118,7 +1130,7 @@ sealed partial class PcDrive : IDisposable
             }
         }
         public override int Create(string raw, uint opts, uint access, uint attrs, byte[] security, ulong alloc,
-            out object n, out object d, out Info info, out string normal)
+            out object? n, out object? d, out Info info, out string? normal)
         {
             lock (gate)
             {

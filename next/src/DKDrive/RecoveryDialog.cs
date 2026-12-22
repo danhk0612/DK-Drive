@@ -147,9 +147,7 @@ sealed class RecoveryDialog : Window
             }
             if (Fits(full)) return;
             string prefix = $"{number}. " + full[..^item.Name.Length];
-#if WINFSP_DEV
             if (item.HistoryStamp != null) prefix = full[..^item.Name.Length];
-#endif
             string leaf = Path.GetFileName(item.Name);
             string? folder = Path.GetFileName(Path.GetDirectoryName(item.Name));
             string tail = string.IsNullOrEmpty(folder) ? "" : Path.Combine("…", folder, leaf);
@@ -217,23 +215,19 @@ sealed class RecoveryDialog : Window
         serverCopy.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         serverCopy.Visible = false;
         MountPlan.ServerVersion? serverVersion = null;
-#if WINFSP_DEV
-        bool canResume = !working && !keyReview && profile != null && PcDrive.CanResume(plan, profile, items);
+        bool canResume = !working && !keyReview && profile is { LocalReadOnly: false } && PcDrive.CanResume(plan, profile, items);
         if (canResume)
         {
             note.Text = "편집을 계속하면 모든 PC 저장본이 서버 파일 대신 표시됩니다.";
             note.Width = 450;
         }
-#endif
         string defaultNote = note.Text;
         void OfferServerCopy(MountPlan.ServerVersion? version)
         {
             serverVersion = version;
             serverCopy.Visible = version != null;
             note.Width = (version == null ? open.Right : serverCopy.Left - Px(10)) - note.Left;
-#if WINFSP_DEV
             if (canResume) note.Width = serverCopy.Left - Px(10) - note.Left;
-#endif
             note.Text = version == null ? defaultNote : "‘다른 이름으로 저장’은 PC 작업 사본을 복사합니다.";
         }
 
@@ -255,7 +249,6 @@ sealed class RecoveryDialog : Window
         proceed.AccessibleDescription = "이 연결에서는 전체 캐시를 사용하지 않고 서버에서 다시 읽습니다. 미전송 파일은 PC에 남습니다.";
         Tips.SetToolTip(proceed, proceed.AccessibleDescription);
         proceed.Visible = profile != null;
-#if WINFSP_DEV
         Button? resume = null;
         if (canResume)
         {
@@ -266,7 +259,6 @@ sealed class RecoveryDialog : Window
             proceed.EnabledChanged += (_, _) => resume.Enabled = proceed.Enabled && canResume;
             Controls.Add(resume);
         }
-#endif
         var copy = Btn("다른 이름으로 저장");
         CancellationTokenSource? lookup = null;
         void CancelLookup()
@@ -344,13 +336,11 @@ sealed class RecoveryDialog : Window
         {
             CancelLookup();
             OfferServerCopy(null);
-#if WINFSP_DEV
             if (resume != null)
             {
                 resume.Visible = canResume = false;
                 note.Text = defaultNote = "PC 저장본이 바뀌었습니다. 다시 확인하세요.";
             }
-#endif
             copy.Enabled = compare.Enabled = false;
             detail.Text = "현재 파일의 크기와 내용을 다시 확인해야 합니다.";
             Tips.SetToolTip(detail, null);
@@ -368,13 +358,11 @@ sealed class RecoveryDialog : Window
             if (emptyWork) title.Text = "PC에 저장된 작업 사본이 없습니다.";
             if (working) proceed.Enabled = false;
             else proceed.Text = "지문 확인 후 연결";
-#if WINFSP_DEV
             if (resume != null)
             {
                 resume.Visible = canResume = false;
                 defaultNote = "읽기 전용으로 연결해도 미전송 파일은 PC에 남습니다.";
             }
-#endif
             hint.Text = emptyWork ? "창을 닫고 서버 지문을 확인한 뒤 다시 시도하세요." : working
                 ? "지문 확인 전에는 PC에 저장한 사본만 사용할 수 있습니다."
                 : "PC에 사본을 저장하거나 지문을 확인한 뒤 읽기 전용으로 연결하세요.";
@@ -391,11 +379,9 @@ sealed class RecoveryDialog : Window
             string value = supplied ?? p.Secret;
             return value == "" && (p.Key == "" || supplied == null) ? MainWindow.Prompt(p, owner ?? this, action) : value;
         }
-#if WINFSP_DEV
         bool reviewExpired = false;
         bool monitorLost = false;
         CancellationTokenSource? exporting = null;
-#endif
         compare.Click += async (_, _) =>
         {
             if (comparing != null) { comparing.Cancel(); return; }
@@ -460,9 +446,7 @@ sealed class RecoveryDialog : Window
                 if (!copy.Enabled) check.Select();
                 else if (KeyBlocked()) copy.Select();
                 else if (working) compare.Select();
-#if WINFSP_DEV
                 if (reviewExpired) ExpireReview();
-#endif
             }
         };
         const string savedHint = "‘위치 열기’는 저장 폴더를 엽니다. 비교 대상은 목록의 PC 작업 사본입니다.";
@@ -482,7 +466,6 @@ sealed class RecoveryDialog : Window
             ShowLocation(path, message, root);
             if (working && hint.Text == defaultHint) hint.Text = savedHint;
         }
-#if WINFSP_DEV
         void ExpireReview()
         {
             // Resume applies to the entire reviewed set, including unselected files.
@@ -541,16 +524,12 @@ sealed class RecoveryDialog : Window
             };
             Disposed += (_, _) => { watcher?.Dispose(); watcher = null; };
         }
-#else
-        CancellationTokenSource? exporting = null;
-#endif
         void StopExport()
         {
             exporting?.Cancel();
             state.Text = "저장 취소 중 · 임시 파일을 정리하고 있습니다.";
             Tips.SetToolTip(state, state.Text);
         }
-#if WINFSP_DEV
         bool historyView = profile == null && items.Count > 0 && items.All(x => x.HistoryStamp != null);
         RecoveryItem? inspected = null;
         bool Unconfirmed(RecoveryItem item) => !working && profile != null && item.UnconfirmedStage(plan, profile);
@@ -619,14 +598,12 @@ sealed class RecoveryDialog : Window
                 }
             };
         }
-#endif
         copy.Click += async (_, _) => await Export(false);
         serverCopy.Click += async (_, _) => await Export(true);
         async Task Export(bool server)
         {
             if (exporting != null) { StopExport(); return; }
             if (list.SelectedItem is not RecoveryItem item) return;
-#if WINFSP_DEV
             bool unconfirmed = Unconfirmed(item);
             if (historyView || unconfirmed)
             {
@@ -634,32 +611,23 @@ sealed class RecoveryDialog : Window
                 item = inspected;
             }
             if (!unconfirmed && !item.Complete) return;
-#else
-            if (!item.Complete) return;
-#endif
             var version = serverVersion;
             int before = edits;
             bool Current() => !server || (working && profile != null && version != null && serverVersion == version &&
                 edits == before && ReferenceEquals(list.SelectedItem, item));
             if (!Current()) return;
             string name = Path.GetFileName(item.Name);
-#if WINFSP_DEV
             string suffix = historyView ? " (이전 사본)" : unconfirmed ? " (미확인)" : item.PreviousEdit ? " (이전 저장본)" : "";
             if (suffix.Length != 0) name = Path.GetFileNameWithoutExtension(name) + suffix + Path.GetExtension(name);
-#endif
             using var picker = new SaveFileDialog
             {
                 FileName = server ? Path.GetFileNameWithoutExtension(name) + " (서버)" + Path.GetExtension(name) : name,
                 Title = server ? "비교한 서버 사본을 PC에 저장" : working ? "작업 사본을 다른 이름으로 저장" : "새 파일로 복구",
                 OverwritePrompt = false, CheckWriteAccess = false, RestoreDirectory = true
             };
-#if WINFSP_DEV
             if (unconfirmed) picker.Title = "미확인 PC 사본 저장 · 내용이 일부 누락될 수 있습니다";
-#endif
             if (picker.ShowDialog(this) != DialogResult.OK || !Current()) return;
-#if WINFSP_DEV
             if (reviewExpired) return;
-#endif
             bool checkingDestination = server;
             CancelLookup();
             bool canCompare = compare.Enabled;
@@ -694,14 +662,12 @@ sealed class RecoveryDialog : Window
                     ShowExport(destination, "서버 사본 저장 완료 · 저장한 파일 위치", Path.GetPathRoot(destination));
                     return;
                 }
-#if WINFSP_DEV
                 if (unconfirmed)
                 {
                     await Task.Run(() => item.ExportStage(plan, profile!, destination, cancel.Token));
                     ShowExport(destination, "미확인 사본 저장 완료 · 파일을 열어 내용을 확인하세요.", Path.GetPathRoot(destination));
                     return;
                 }
-#endif
                 await Task.Run(() => plan.ExportLocalCopy(item, destination, cancel.Token));
                 ShowExport(destination, working ? "PC 사본 저장 완료 · 저장한 파일 위치" : "저장한 사본 · 내용 일치 확인");
             }
@@ -734,10 +700,8 @@ sealed class RecoveryDialog : Window
                     Tips.SetToolTip(result, result.Text);
                     ShowLocation(item.PathOnDisk, ex is IOException ? ex.Message : "저장 실패 · 연결과 폴더 권한을 확인하세요.");
                 }
-#if WINFSP_DEV
                 else if (unconfirmed)
                     ShowLocation(item.PathOnDisk, "저장 실패 · DK-Drive 폴더 밖의 PC 경로에 새 이름으로 저장하세요.");
-#endif
                 else ShowLocation(item.PathOnDisk, "저장 실패 · 기존 파일과 겹치지 않는 새 위치를 선택하세요.");
             }
             finally
@@ -751,9 +715,7 @@ sealed class RecoveryDialog : Window
                 KeyBlocked();
                 if (!copy.Enabled) check.Select();
                 else if (checkingDestination && Current()) serverCopy.Select();
-#if WINFSP_DEV
                 if (reviewExpired) ExpireReview();
-#endif
             }
         }
         if (working)
@@ -816,7 +778,6 @@ sealed class RecoveryDialog : Window
                 ShowLocation(item.PathOnDisk, "빈 폴더 · 서버 미전송");
                 result.Text = "서버에 생성됐는지 확인할 때까지 전송을 보류합니다.";
             }
-#if WINFSP_DEV
             inspected = null;
             bool unconfirmed = Unconfirmed(item);
             if (historyView || unconfirmed)
@@ -861,7 +822,6 @@ sealed class RecoveryDialog : Window
                 }
                 return;
             }
-#endif
             if (!item.Complete) return;
             using var current = new CancellationTokenSource();
             lookup = current;
@@ -919,7 +879,6 @@ sealed class RecoveryDialog : Window
         Controls.AddRange([result, compare, note, serverCopy, footer]);
         if (!working && profile is { Protocol: "SFTP" })
         {
-#if WINFSP_DEV
             bool CanSend(RecoveryItem item) => !profile.ReadOnly && allowComparison &&
                 item is { Complete: true, Receipt: not null, InspectedHash.Length: 32, Variant: null,
                     RemovedProfileId: null, RecoveryBase: null, WorkBase: null, HistoryStamp: null } &&
@@ -963,7 +922,6 @@ sealed class RecoveryDialog : Window
                     DialogResult = DialogResult.Retry;
                 };
             }
-#endif
             var requests = new NewFileRequest(plan, profile);
             bool empty = items.Count == 0;
             if (empty)

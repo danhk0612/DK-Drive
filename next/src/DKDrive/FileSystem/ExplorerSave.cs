@@ -48,7 +48,7 @@ internal static class ExplorerSave
         Directory.CreateDirectory(Path.GetDirectoryName(archive)!);
         RecoveryItem.CheckWorkPath(plan.Root, archive);
         RecoveryItem.CheckWorkPath(plan.Root, path);
-        if (!TrialDrive.ArchiveVerified(held, path, hash, archive, token)) return false;
+        if (!DriveVolume.ArchiveVerified(held, path, hash, archive, token)) return false;
         // An unchanged save has no separate confirmed request snapshot.
         if (completed != Guid.Empty) retention.Record(completed, archive, hash, held);
         return true;

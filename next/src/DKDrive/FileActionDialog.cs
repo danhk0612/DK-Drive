@@ -1,4 +1,3 @@
-#if WINFSP_DEV
 using Item = DKDrive.SftpFileActions.Item;
 using FileState = DKDrive.SftpFileActions.State;
 
@@ -262,4 +261,3 @@ sealed class FileActionDialog : Window
         UpdateActions();
     }
 }
-#endif

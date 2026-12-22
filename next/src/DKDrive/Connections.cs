@@ -41,11 +41,9 @@ sealed partial class MainWindow
 
     static int Priority(string message) => message switch
     {
-#if WINFSP_DEV
         PcDrive.CloseWriter or PcDrive.PendingOperation => 7,
         PcDrive.CacheWarning or PcDrive.DiskWarning => 5,
         PcDrive.IdleStatus => 2,
-#endif
         var m when m.Contains("복구") => 6,
         var m when m.Contains("실패") || m.Contains("미확인") || m.Contains("초과") => 5,
         var m when m.Contains("전송") => 4,
@@ -69,11 +67,9 @@ sealed partial class MainWindow
         bool caution = list.Length > 0 && list[0].Message is FullWarning or FolderWarning or Refreshed + Cached;
         status.ForeColor = priority >= 5 || caution ? Color.SandyBrown : Gray(206);
         var details = string.Join(Environment.NewLine, list.Select(x => x.Drive + " " + x.Message));
-#if WINFSP_DEV
         if (list.Any(x => x.Message == PcDrive.CacheWarning))
             details += Environment.NewLine + "저장하지 못한 작업은 다른 위치에 먼저 저장하세요." +
                 Environment.NewLine + "연결 끊기 → 드라이브 설정 → 고급 옵션 → 캐시(GiB) 늘리기 → 저장 후 다시 연결";
-#endif
         if (list.Any(x => x.Message is FullWarning or FolderWarning or Refreshed + Cached))
             details += Environment.NewLine + "연결 끊기 → 드라이브 설정 → 고급 옵션 → 쓰기 캐시와 폴더 정보 유지 0초 권장";
         status.AccessibleDescription = details;
@@ -269,7 +265,6 @@ sealed partial class MainWindow
         }
     }
 
-#if WINFSP_DEV
     async void ReleaseIdleDrive(Profile profile, Mount mount)
     {
         busy.Add(profile.Id);
@@ -288,7 +283,6 @@ sealed partial class MainWindow
         finally { busy.Remove(profile.Id); Render(); }
         CheckLocalRecovery(profile, reconnect: true, failure: mount.TrustFailure);
     }
-#endif
 
     void CheckExited()
     {
@@ -302,7 +296,6 @@ sealed partial class MainWindow
         foreach (var (id, mount) in mounts.ToArray())
         {
             if (busy.Contains(id)) continue;
-#if WINFSP_DEV
             if (mount.Editing)
             {
                 var edited = profiles.First(x => x.Id == id);
@@ -338,7 +331,6 @@ sealed partial class MainWindow
                     Render();
                 }
             }
-#endif
             if (mount.Running)
             {
                 if (retryCount.TryGetValue(id, out var state))
@@ -399,9 +391,7 @@ sealed partial class MainWindow
         catch (Exception ex) when (ex is TaskCanceledException or HttpRequestException or TimeoutException
             or System.Text.Json.JsonException or KeyNotFoundException) { }
 
-#if WINFSP_DEV
         mount.PauseRemoteReads();
-#endif
         online.Remove(id);
         if (retryCount.TryGetValue(id, out var retry)) retryCount[id] = (retry.Attempt, null);
         if (mount.CredentialRejected) rejectedCredentials.Add(id);
@@ -440,7 +430,6 @@ sealed partial class MainWindow
             }
         }
 
-#if WINFSP_DEV
         async Task RefreshAfterPoll(Guid id, Mount mount)
         {
             // Only this drive must wait for its directory poll to release busy.
@@ -471,20 +460,17 @@ sealed partial class MainWindow
             }
         }
         int polling = 0;
-#endif
         var pendingRefreshes = new List<Task>();
         if (!automatic) CheckExited();
         foreach (var (id, mount) in mounts.ToArray())
         {
             if (!mounts.TryGetValue(id, out var current) || current != mount) continue;
-#if WINFSP_DEV
             if (mount.Editing && !mount.Running) continue;
             if (!automatic && !mount.Polling.IsCompleted)
             {
                 pendingRefreshes.Add(RefreshAfterPoll(id, mount));
                 continue;
             }
-#endif
             if (resumed && online.Contains(id)) mount.ResumePending = true;
             if (busy.Contains(id)) continue;
 
@@ -496,9 +482,7 @@ sealed partial class MainWindow
             {
                 if (mount.TrustFailure is string warning)
                 {
-#if WINFSP_DEV
                     mount.PauseRemoteReads();
-#endif
                     if (mount.CredentialRejected) rejectedCredentials.Add(id);
                     recheck.Remove(id);
                     if (online.Remove(id) || notices.GetValueOrDefault(id) != warning)
@@ -515,7 +499,6 @@ sealed partial class MainWindow
                 }
                 else if (!online.Contains(id) || (!wake && !mount.NetworkFailure))
                 {
-#if WINFSP_DEV
                     // Read through the normal directory cache. Do not invalidate
                     // unrelated folders or issue an rclone refresh on each tick.
                     if (online.Contains(id) && mount.WatchDue)
@@ -523,18 +506,13 @@ sealed partial class MainWindow
                         polling++;
                         pendingRefreshes.Add(mount.Polling = Poll(id, mount));
                     }
-#endif
                     continue;
                 }
             }
             pendingRefreshes.Add(RefreshOne(profiles.First(x => x.Id == id), mount, attempt));
         }
         if (pendingRefreshes.Count == 0) return;
-#if WINFSP_DEV
         if (pendingRefreshes.Count != polling) Render();
-#else
-        Render();
-#endif
         await Task.WhenAll(pendingRefreshes);
     }
 
@@ -575,13 +553,11 @@ sealed partial class MainWindow
     async void Toggle(Profile p, string? supplied = null, bool automatic = false, bool explorerWrites = false)
     {
         if (preview) { status.Text = "미리보기 · 연결하지 않음"; return; }
-#if WINFSP_DEV
         if (!automatic && mounts.TryGetValue(p.Id, out var polled) && !polled.Polling.IsCompleted)
         {
             await polled.Polling;
             if (mounts.GetValueOrDefault(p.Id) != polled) return;
         }
-#endif
         if (quitting || busy.Contains(p.Id)) return;
         bool starting = !mounts.ContainsKey(p.Id);
         if (!automatic && Retries.BeforeManualToggle(p.Id, starting))
@@ -592,6 +568,7 @@ sealed partial class MainWindow
         }
         bool checkKey = starting && p.Protocol == "SFTP" &&
             (pendingHostKeys.Contains(p.Id) || ActionText(p) == "지문 확인");
+        explorerWrites = starting && p.AllowExplorerWrites(explorerWrites, automatic, checkKey, false);
         if (checkKey && automatic)
         {
             Notice(p, "서버 지문 확인 필요");
@@ -614,15 +591,10 @@ sealed partial class MainWindow
             if (mounts.TryGetValue(p.Id, out var active))
             {
                 Render();
-#if WINFSP_DEV
                 bool wasEditing = active.Editing;
-#endif
                 await active.Stop();
-#if WINFSP_DEV
                 bool checkActions = wasEditing && active.EditStatus.StartsWith("탐색기 반영 확인 필요");
-#endif
                 ReleaseMount(p, active, requested: true);
-#if WINFSP_DEV
                 if (wasEditing)
                 {
                     var stoppedPlan = MountPlan.Default with { Root = store.Root };
@@ -634,19 +606,12 @@ sealed partial class MainWindow
                     }
                     else if (checkActions) Notice(p, "탐색기 반영 미확인 · 설정 우클릭으로 파일 작업 기록을 확인하세요.");
                 }
-#endif
                 return;
             }
-#if WINFSP_DEV
             var plan = MountPlan.Default with { Root = store.Root };
-#else
-            var plan = MountPlan.Default with { Root = store.Root, Exe = Path.Combine(store.Root, "rclone.exe") };
-#endif
             var writeRoot = plan.WriteRoot(p);
             bool recoveryHold = false;
-#if WINFSP_DEV
             List<RecoveryItem>? resume = null;
-#endif
             bool requestedReview = review.Contains(p.Id);
             RecoveryItem? retryItem = null;
             while (true)
@@ -662,10 +627,8 @@ sealed partial class MainWindow
                 review.Add(p.Id);
                 recoveryHold = true;
                 Notice(p, "복구 확인 필요 · 전송 보류");
-#if WINFSP_DEV
                 // A recovery decision must never carry consent into a resumed session.
-                if (explorerWrites) return;
-#endif
+                explorerWrites = false;
                 var policy = store.PendingAction(pending != null && Visible && WindowState != FormWindowState.Minimized,
                     requestedReview);
                 if (pending == null || policy == RecoveryPolicy.Hold) return;
@@ -694,14 +657,12 @@ sealed partial class MainWindow
                     rejectedCredentials.Add(p.Id);
                     askAgain = true;
                 }
-#if WINFSP_DEV
-                if (decision == DialogResult.Continue && !automatic && !checkKey &&
+                if (decision == DialogResult.Continue && !p.LocalReadOnly && !automatic && !checkKey &&
                     PcDrive.CanResume(plan, p, pending))
                 {
                     resume = pending;
                     break;
                 }
-#endif
                 if (decision == DialogResult.OK) break;
                 if (decision != DialogResult.Retry) return;
                 retryItem = recovery.SelectedRecovery;
@@ -757,24 +718,17 @@ sealed partial class MainWindow
             Render();
             Notice(p, "연결 중");
             var connection = p;
-#if WINFSP_DEV
-            bool editPc = p.Protocol == "SFTP" && (!recoveryHold || resume != null);
+            bool editPc = !p.LocalReadOnly && (!recoveryHold || resume != null);
             if (editPc) connection = p with { Name = "", ReadOnly = true };
-            else
-#endif
-            if (recoveryHold) connection = MountPlan.RecoveryView(p);
+            else if (recoveryHold) connection = MountPlan.RecoveryView(p);
             var cmd = await plan.Prepare(connection, secret);
             var session = new Mount();
-#if WINFSP_DEV
             try
             {
                 if (editPc) await session.StartPc(plan, p, cmd, secret, resume,
-                    explorerWrites: explorerWrites && !p.ReadOnly && !automatic && !recoveryHold && resume == null);
+                    explorerWrites: p.AllowExplorerWrites(explorerWrites, automatic, checkKey, recoveryHold || resume != null));
                 else await session.Start(cmd, p.Drive);
             }
-#else
-            try { await session.Start(cmd, p.Drive); }
-#endif
             catch
             {
                 if (session.CredentialRejected) rejectedCredentials.Add(p.Id);
@@ -788,9 +742,7 @@ sealed partial class MainWindow
                 retryCount[p.Id] = ObserveRetry(retry, true, Environment.TickCount64);
             if (!recoveryHold) review.Remove(p.Id);
             Notice(p, recoveryHold ? RecoveryReadOnly : "준비");
-#if WINFSP_DEV
             if (session.Editing) Notice(p, session.EditStatus);
-#endif
         }
         catch (Exception e) when (e is IOException or TimeoutException or HttpRequestException
             or TaskCanceledException or System.ComponentModel.Win32Exception or UnauthorizedAccessException)
@@ -902,9 +854,7 @@ sealed partial class MainWindow
 
     internal async Task Quit()
     {
-#if WINFSP_DEV
         await Task.WhenAll(mounts.Values.Select(m => m.Polling));
-#endif
         if (quitting || !Enabled) return;
         if (busy.Count > 0)
         {
@@ -917,13 +867,11 @@ sealed partial class MainWindow
         Profile? stopping = null;
         try
         {
-#if WINFSP_DEV
             foreach (var (id, mount) in mounts)
             {
                 stopping = profiles.First(p => p.Id == id);
                 mount.ReserveQuit();
             }
-#endif
             foreach (var (id, mount) in mounts.ToArray())
             {
                 stopping = profiles.First(p => p.Id == id);
@@ -934,9 +882,7 @@ sealed partial class MainWindow
         }
         catch (Exception e) when (e is IOException or HttpRequestException or TimeoutException or TaskCanceledException)
         {
-#if WINFSP_DEV
             foreach (var mount in mounts.Values) mount.CancelQuit();
-#endif
             quitting = false;
             monitor.Start();
             Restore();
@@ -955,11 +901,7 @@ sealed partial class MainWindow
     void Settings()
     {
         const string key = @"Software\Microsoft\Windows\CurrentVersion\Run";
-#if WINFSP_DEV
         const string name = "DK-Drive-Next-Development";
-#else
-        const string name = "DK-Drive-Next";
-#endif
         using var dialog = new Window
         {
             Text = "설정",
@@ -1008,11 +950,9 @@ sealed partial class MainWindow
             info.Text = "충돌 설정을 읽지 못했습니다. 파일 잠금과 권한을 확인하세요.";
         }
         info.SetBounds(18, 96, 488, 36);
-        var note = Caption(preview ? "미리보기에서는 설정을 저장하지 않습니다." : "자동 연결 시에는 전송을 보류하고 서버 파일을 유지합니다.\n읽기 전용 시험판 · 창을 닫으면 트레이에 남습니다.");
+        var note = Caption(preview ? "미리보기에서는 설정을 저장하지 않습니다." : "자동 연결 시에는 서버에 전송하지 않습니다.\n창을 닫으면 트레이에 남습니다.");
         note.SetBounds(18, 132, 488, 52);
-#if WINFSP_DEV
-        if (!preview) note.Text = "SFTP 편집본은 기본적으로 PC에 저장합니다.\n설정 우클릭에서 이번 연결만 탐색기 서버 반영을 선택할 수 있습니다.";
-#endif
+        if (!preview) note.Text = "드라이브 설정의 파일 작업에서 쓰기 방식을 선택합니다.\n자동 연결·복구 재개 시 서버에 자동 전송하지 않습니다.";
         var recover = Btn("PC 저장본 복구");
         recover.SetBounds(18, 197, 258, 34);
         recover.Visible = !preview;

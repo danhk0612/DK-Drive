@@ -2,6 +2,8 @@
 
 일반 앱 빌드에 포함되지 않는 Windows 전용 통합 시험이다. .NET 10 SDK와 설치된 WinFsp의 winfsp-msil.dll을 사용한다.
 
+시험 프로젝트는 개발판을 참조한다. 기존 시험의 `TrialDrive`는 [공통 볼륨 구현](../../src/DKDrive/FileSystem/DriveVolume.cs)의 별칭이다. 호스트에서는 [무마운트 검사](../../tests/BETA-CHECKS.md)만 실행한다.
+
 ### 드라이브를 연결하지 않는 검사
 
 저장소 루트에서 아래 명령을 실행한다. 임시 PC 폴더의 파일 콜백과 로컬 루프백 응답 중단을 검사한다. rclone 및 실제 드라이브 문자를 사용하지 않는다. 사용자 NAS에 연결하지 않는다.

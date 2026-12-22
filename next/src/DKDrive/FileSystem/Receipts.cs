@@ -1,3 +1,4 @@
+#nullable disable
 using DKDrive;
 using System.Security.Cryptography;
 
@@ -55,7 +56,9 @@ sealed class Receipts(string state, Guid profile)
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
 
+#if DK_DEVELOPMENT
     public Action<string> BeforeCommit;
+#endif
 
     public byte[] Seal(string relative, FileStream file, string baseline, SftpEditBase evidence = null)
     {
@@ -75,7 +78,9 @@ sealed class Receipts(string state, Guid profile)
             output.Write(bytes);
             output.Flush(true);
         }
+#if DK_DEVELOPMENT
         BeforeCommit?.Invoke(relative);
+#endif
         File.Move(tmp, record, true);
         return digest;
     }

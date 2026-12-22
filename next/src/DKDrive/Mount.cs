@@ -223,9 +223,7 @@ sealed partial class Mount : IDisposable
         {
             if (cmd.ArgumentList.FirstOrDefault() == "mount" && OptionIndex(cmd, "--read-only") >= 0)
                 readOnlyJob = ReadOnlyJob.Create();
-#if WINFSP_DEV
             pc?.Configure(cmd);
-#endif
             process.Start();
             started = true;
             if (readOnlyJob != null) ReadOnlyJob.Attach(readOnlyJob, process.SafeHandle);
@@ -237,10 +235,8 @@ sealed partial class Mount : IDisposable
             int seconds = index >= 0 ? int.Parse(cmd.ArgumentList[index + 1].TrimEnd('s')) : 60;
             var deadline = Task.Delay(TimeSpan.FromSeconds(seconds + 5));
             await Task.WhenAny(endpoint.Task, exited, deadline, startupRejected.Task);
-#if WINFSP_DEV
             if (pc != null && endpoint.Task.IsCompletedSuccessfully && Running && TrustFailure == null && !deadline.IsCompleted)
                 await Task.Run(() => pc.Attach(endpoint.Task.Result.Port));
-#endif
             // RC can start before WinFsp assigns the letter. Poll the local drive list
             // briefly, then back off for slow servers without probing missing paths.
             int probe = 0;
@@ -263,9 +259,7 @@ sealed partial class Mount : IDisposable
         catch (Exception error)
         {
             State = Phase.Failed;
-#if WINFSP_DEV
             pc?.Dispose();
-#endif
             if (Running) process.Kill();
             exited ??= started ? process.WaitForExitAsync() : Task.CompletedTask;
             if (await StartupFailure(error, exited) is IOException failure) throw failure;
@@ -278,7 +272,6 @@ sealed partial class Mount : IDisposable
         // HasExited can become true before the final stderr callbacks run.
         // A late login or host key warning must win over a transport error.
         await exited.ConfigureAwait(false);
-#if WINFSP_DEV
         if (pc != null || error is PcDrive.RootRequestFailure)
         {
             if (TrustFailure is string warning) return new IOException(warning, error);
@@ -288,7 +281,6 @@ sealed partial class Mount : IDisposable
                  (int?)request.StatusCode >= 500 && NetworkFailure))
                 return new NetworkUnavailable();
         }
-#endif
         return error is (TimeoutException or NetworkUnavailable) && TrustFailure != null
             ? new IOException(Failure, error) : null;
     }
@@ -317,11 +309,9 @@ sealed partial class Mount : IDisposable
 
     public async Task<bool> RefreshDirectories()
     {
-#if WINFSP_DEV
         // WinFsp reads the backend directly. The separate WebDAV VFS may
         // still be starting when the drive is already serving files.
         if (Editing) return await pc!.RefreshRoot(rc.BaseAddress!.Port);
-#endif
         // Invalidate nested listings without crawling the entire NAS.
         using var forget = await rc.PostAsync("vfs/forget", null);
         forget.EnsureSuccessStatusCode();
@@ -357,7 +347,6 @@ sealed partial class Mount : IDisposable
     internal async Task<string?> RefreshStatus(int observed, bool hostKeyMatched)
     {
         if (!await RefreshDirectories()) return null;
-#if WINFSP_DEV
         // The read-only bridge has no VFS disk cache. Only WinFsp knows
         // whether local edits exist. Keep the generation and identity checks.
         if (Editing)
@@ -367,7 +356,6 @@ sealed partial class Mount : IDisposable
             if (!await pc.RefreshOpenDirectories()) return null;
             return Running && FailureVersion == observed && TrustFailure == null ? EditStatus : null;
         }
-#endif
         string status = await TransferStatus();
         // An unreadable stats reply cannot establish that a trust warning is resolved.
         // A reported transfer failure, however, is a valid reply and must remain visible.
@@ -592,7 +580,6 @@ sealed partial class Mount : IDisposable
     async Task StopCore(Func<string, Task<byte[]?>>? verifyServer)
     {
         if (State != Phase.Online) return;
-#if WINFSP_DEV
         if (Editing)
         {
             await Task.Run(pc!.Detach);
@@ -602,7 +589,6 @@ sealed partial class Mount : IDisposable
             State = Phase.Offline;
             return;
         }
-#endif
         State = Phase.Stopping;
         try
         {
@@ -664,9 +650,7 @@ sealed partial class Mount : IDisposable
 
     public void Dispose()
     {
-#if WINFSP_DEV
         pc?.Dispose();
-#endif
         rc.Dispose();
         process.Dispose();
         readOnlyJob?.Dispose();
