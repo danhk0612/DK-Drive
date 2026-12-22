@@ -1049,6 +1049,51 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
                 SftpPublishTrial.Recheck(client, "/", "new.js", create.Journal, true));
             Assert.False(File.Exists(At("files/new.js")));
             Assert.Equal("pending", File.ReadAllText(local));
+
+            // A PC receipt alone never starts a transfer. The explicit request survives
+            // the loopback backend's refusal even when no upload can be prepared.
+            var p = new Profile { Drive = "T:", Host = "127.0.0.1", User = "test", Port = port,
+                Folder = "/", ReadOnly = false };
+            var plan = new MountPlan("unused.exe", root.FullName, ServerIdentity.TrustFile(root.FullName, p));
+            new ServerIdentity("ssh-rsa", Convert.ToBase64String(key)).Save(root.FullName, p);
+            MountTests.WriteStageReceipt(plan, p, "요청.txt", false);
+            var pc = Assert.Single(PendingCache.ForReview(plan.WriteRoot(p), plan.CachePath(p)));
+            Assert.Empty(SftpPublishTrial.ReviewNew(plan, p, secret));
+            Assert.False(SftpPublishTrial.SubmitNew(plan, p, secret, pc));
+            var pending = Assert.Single(SftpPublishTrial.ReviewNew(plan with { }, p with { }, secret));
+            Assert.Equal("요청.txt", pending.Name);
+            Assert.NotNull(pending.Id);
+            Assert.Equal(SftpCreate.Confirmation.Unverified, pending.Status);
+            var dir = Path.Combine(plan.CachePath(p), "requests");
+            var savedRequest = Assert.Single(Directory.GetFiles(dir));
+            var proof = File.ReadAllBytes(savedRequest);
+            Assert.ThrowsAny<IOException>(() => SftpPublishTrial.SubmitNew(plan, p, secret, pc));
+            Assert.Equal(proof, File.ReadAllBytes(savedRequest));
+            Assert.False(File.Exists(At("files/요청.txt")));
+            Assert.Single(Directory.GetFiles(Path.GetDirectoryName(pc.PathOnDisk)!));
+            Assert.Equal("local", File.ReadAllText(pc.PathOnDisk));
+
+            // Model a crash after preparation, then query through a fresh pinned connection.
+            var store = new NewFileRequest(plan, p);
+            MountTests.WriteStageReceipt(plan, p, "별도.txt", false);
+            var request = new NewFileRequest.Entry(Guid.NewGuid(), "별도.txt", "/별도.txt",
+                Convert.ToHexString(pc.InspectedHash!), store.Pin().Fingerprint);
+            using (store.Begin(request)) { }
+            using (store.Prepare(request, new(1, 1, 420))) { }
+            NewFileRequest.Result Reopen() =>
+                Assert.Single(SftpPublishTrial.ReviewNew(plan, p, secret), r => r.Id == request.Id);
+            File.WriteAllText(At("files/별도.txt"), "other");
+            Assert.Equal(SftpCreate.Confirmation.Changed, Reopen().Status);
+            Assert.Equal("other", File.ReadAllText(At("files/별도.txt")));
+            File.WriteAllText(At("files/별도.txt"), "local");
+            Assert.Equal(SftpCreate.Confirmation.Unverified, Reopen().Status); // Unknown UID/GID
+            var interrupted = At($"files/.dk-{request.Id:N}.upload");
+            File.WriteAllText(interrupted, "unfinished");
+            File.WriteAllText(At("files/별도.txt"), "other");
+            Assert.Equal(SftpCreate.Confirmation.Unverified, Reopen().Status);
+            Assert.Equal("unfinished", File.ReadAllText(interrupted));
+            Assert.Equal(proof, File.ReadAllBytes(savedRequest));
+            Assert.Equal("local", File.ReadAllText(pc.PathOnDisk));
         }
         finally
         {

@@ -7,7 +7,7 @@ using Renci.SshNet.Common;
 namespace DKDrive;
 
 // Test-only until safe replacement, metadata and interruption recovery are verified.
-internal sealed class SftpPublishTrial
+internal sealed partial class SftpPublishTrial
 {
     readonly SftpClient client;
     readonly string target;
@@ -28,6 +28,15 @@ internal sealed class SftpPublishTrial
 
     FileStream? Record(string recoveryCopy, Entry entry, bool intent = false)
     {
+        if (request != null)
+        {
+            if (entry.Id != request.Id || entry.Target != request.Target || entry.Original.Length != 0 ||
+                Convert.ToHexString(entry.Edited) != request.Digest || requests!.Pin().Fingerprint != request.Fingerprint)
+                throw new RecoveryChanged();
+            if (intent) return requests.Begin(request);
+            var access = entry.NewFileAccess ?? throw new RecoveryChanged();
+            return requests.Prepare(request, new(access.Owner, access.Group, access.Mode));
+        }
         var path = recoveryCopy + "." + id.ToString("N") + (intent ? ".intent" : ".json");
         var bytes = JsonSerializer.SerializeToUtf8Bytes(entry with { Stage = intent ? "intent" : "prepared" });
         var held = WriteAndHold(path, bytes);
@@ -316,7 +325,11 @@ internal sealed class SftpPublishTrial
             bool OriginalIntact(string path) => MatchesVersion(client, path, originalAccess, baseline!);
             if (!TryPublishNames(target, Upload, Backup, baseline != null, client.Exists, OriginalIntact, UploadIntact,
                 (from, to) => client.RenameFile(from, to, false), beforeBackup, beforeRename,
-                () => SftpCreate.CheckName(client, target, false))) return false;
+                () => SftpCreate.CheckName(client, target, false) &&
+                    (request == null || requests!.Pin().Fingerprint == request.Fingerprint))) return false;
+            if (request != null)
+                return requests!.InspectEntry(request, (entry, access) => Observe(check, entry, access)).Status ==
+                    SftpCreate.Confirmation.Confirmed;
             return Journal != null &&
                 Recheck(check, target[..target.LastIndexOf('/')] + "/", Path.GetFileName(target), Journal) == Review.Published;
         }

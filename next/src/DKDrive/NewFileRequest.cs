@@ -1,0 +1,176 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+
+namespace DKDrive;
+
+// Separate from StageReceipt. Only the explicit new-file trial may start a request.
+// Never infer a request from an absent baseline, or enqueue a request during review.
+internal sealed class NewFileRequest(MountPlan plan, Profile profile)
+{
+    internal sealed record Permissions(int Owner, int Group, int Mode);
+    internal sealed record Entry(Guid Id, string Name, string Target, string Digest, string Fingerprint);
+    internal sealed record Result(string? Name, Guid? Id, SftpCreate.Confirmation Status);
+    sealed record Prepared(Entry Request, Permissions Access);
+
+    readonly string state = plan.CachePath(profile);
+    string Folder => Path.Combine(state, "requests");
+    string Slot(string name) => Convert.ToHexString(StageReceipt.Binding(profile.Id,
+        Path.GetFileName(state), name.ToUpperInvariant()));
+
+    internal string Target(string name, string workingDirectory)
+    {
+        var relative = SftpCreate.RelativePath(profile, name);
+        var home = profile.Folder.StartsWith('/') ? "/" : workingDirectory;
+        if (!home.StartsWith('/') || !SftpCreate.ValidFolder(home)) throw new RecoveryChanged();
+        var parent = string.Join('/', profile.Folder.Split('/', StringSplitOptions.RemoveEmptyEntries));
+        return home.TrimEnd('/') + "/" + (parent.Length == 0 ? "" : parent + "/") + relative;
+    }
+
+    internal ServerIdentity Pin() =>
+        ServerIdentity.ParseSaved(File.ReadAllText(plan.KnownHosts), profile) ?? throw new RecoveryChanged();
+
+    byte[] Purpose(string file) => StageReceipt.Binding(profile.Id, Path.GetFileName(state), "request-v1\0" + file);
+
+    FileStream Write<T>(string file, T value)
+    {
+        var path = Path.Combine(Folder, file);
+        RecoveryItem.CheckWorkPath(plan.Root, path);
+        Directory.CreateDirectory(Folder);
+        RecoveryItem.CheckWorkPath(plan.Root, path);
+        byte[] data = ProtectedData.Protect(JsonSerializer.SerializeToUtf8Bytes(value), Purpose(file),
+            DataProtectionScope.CurrentUser);
+        if (data.Length > 65536) throw new RecoveryChanged();
+        using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            output.Write(data);
+            output.Flush(true);
+        }
+        var held = Open(file);
+        try
+        {
+            if (held.Length != data.Length || !SHA256.HashData(held).SequenceEqual(SHA256.HashData(data)))
+                throw new RecoveryChanged();
+            return held;
+        }
+        catch { held.Dispose(); throw; }
+    }
+
+    FileStream Open(string file)
+    {
+        var path = Path.Combine(Folder, file);
+        RecoveryItem.CheckWorkPath(plan.Root, path);
+        return File.OpenRead(path);
+    }
+
+    T Read<T>(FileStream input) where T : class
+    {
+        if (input.Length is < 1 or > 65536) throw new RecoveryChanged();
+        byte[] data = new byte[input.Length];
+        input.ReadExactly(data);
+        var bytes = ProtectedData.Unprotect(data, Purpose(Path.GetFileName(input.Name)), DataProtectionScope.CurrentUser);
+        return JsonSerializer.Deserialize<T>(bytes) ?? throw new RecoveryChanged();
+    }
+
+    // Re-read the protected receipt even when the caller still has a previously verified row.
+    internal FileStream HoldCurrent(RecoveryItem item)
+    {
+        if (profile.ReadOnly || profile.Id == Guid.Empty || !item.Complete || item.PreviousEdit ||
+            item.RemovedProfileId != null || item.EmptyFolder || item.Variant != null ||
+            item.Receipt is not { Baseline: null } || item.InspectedHash is not { Length: 32 } ||
+            item.PathOnDisk != Path.Combine(state, "stage", item.Name) ||
+            item.CacheBase != Path.GetDirectoryName(plan.WriteRoot(profile))) throw new RecoveryChanged();
+        _ = SftpCreate.RelativePath(profile, item.Name);
+        RecoveryItem.CheckWorkPath(plan.Root, item.PathOnDisk);
+        var held = File.OpenRead(item.PathOnDisk);
+        try
+        {
+            // Only hash the selected edit. Other staged files may be large or locked.
+            var root = plan.WriteRoot(profile);
+            var matches = PendingCache.Inspect(root).Where(x =>
+                string.Equals(x.Name, item.Name, StringComparison.OrdinalIgnoreCase) &&
+                x.PathOnDisk.StartsWith(state + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                .Take(2).ToArray();
+            if (matches.Length != 1 || matches[0].PathOnDisk != item.PathOnDisk) throw new RecoveryChanged();
+            var current = StageReceipt.Review(matches[0], root, default).Last();
+            if (current is not { Complete: true, Variant: null, Receipt.Baseline: null, InspectedHash: not null } ||
+                !current.InspectedHash.SequenceEqual(item.InspectedHash)) throw new RecoveryChanged();
+            return held;
+        }
+        catch { held.Dispose(); throw; }
+    }
+
+    internal FileStream Begin(Entry entry)
+    {
+        var slot = Slot(entry.Name);
+        // An orphaned proof is also evidence of a previous operation.
+        try { using var existing = Open(slot + ".ready"); throw new RecoveryChanged(); }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { }
+        return Write(slot + ".request", entry);
+    }
+
+    internal FileStream Prepare(Entry entry, Permissions access) =>
+        Write(Slot(entry.Name) + ".ready", new Prepared(entry, access));
+
+    // The user selects an existing request, never a caller-supplied source path.
+    // A missing preparation record does not prevent saving the exact local bytes.
+    internal async Task RecoverLocal(Result selected, string destination, CancellationToken cancellation = default)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (selected.Name == null || selected.Id == null) throw new RecoveryChanged();
+        using var held = Open(Slot(selected.Name) + ".request");
+        var entry = Read<Entry>(held);
+        if (entry.Id == Guid.Empty || entry.Id != selected.Id || entry.Name != selected.Name)
+            throw new RecoveryChanged();
+        _ = SftpCreate.RelativePath(profile, entry.Name);
+        var path = Path.Combine(state, "stage", entry.Name);
+        var item = new RecoveryItem(path, entry.Name, true, "신규 전송 요청의 PC 사본")
+        {
+            CacheBase = plan.Root, InspectedHash = Convert.FromHexString(entry.Digest)
+        };
+        await plan.ExportLocalCopy(item, plan.CheckExportDestination(profile, destination), cancellation);
+    }
+
+    internal Result InspectEntry(Entry entry, Func<Entry, Permissions, SftpCreate.Confirmation> observe) =>
+        Inspect(Slot(entry.Name), (current, access) => current == entry
+            ? observe(current, access) : SftpCreate.Confirmation.Unverified);
+
+    // Discover from the request directory even when the PC file is gone. Never replay,
+    // rename, remove or mark a PC edit complete as a side effect of this query.
+    internal IEnumerable<Result> Review(Func<Entry, Permissions, SftpCreate.Confirmation> observe)
+    {
+        RecoveryItem.CheckWorkPath(plan.Root, Folder);
+        string[] files;
+        try { files = Directory.GetFiles(Folder); }
+        catch (DirectoryNotFoundException) { yield break; }
+        foreach (var slot in files.Select(Path.GetFileNameWithoutExtension).Distinct(StringComparer.OrdinalIgnoreCase))
+            yield return Inspect(slot!, observe);
+    }
+
+    Result Inspect(string slot, Func<Entry, Permissions, SftpCreate.Confirmation> observe)
+    {
+        var pending = new Result(null, null, SftpCreate.Confirmation.Unverified);
+        try
+        {
+            if (slot.Length != 64 || !slot.All(Uri.IsHexDigit)) return pending;
+            using var request = Open(slot + ".request");
+            var entry = Read<Entry>(request);
+            if (entry.Id == Guid.Empty || Slot(entry.Name) != slot) return pending;
+            pending = pending with { Name = entry.Name, Id = entry.Id };
+            using var proof = Open(slot + ".ready");
+            var prepared = Read<Prepared>(proof);
+            if (prepared.Request != entry ||
+                prepared.Access is not { Owner: >= 0, Group: >= 0, Mode: >= 0 and <= 511 } ||
+                Pin().Fingerprint != entry.Fingerprint) return pending;
+            _ = SftpCreate.RelativePath(profile, entry.Name);
+            var path = Path.Combine(state, "stage", entry.Name);
+            RecoveryItem.CheckWorkPath(plan.Root, path);
+            using var held = File.OpenRead(path);
+            if (Convert.ToHexString(SHA256.HashData(held)) != entry.Digest) return pending;
+            var result = observe(entry, prepared.Access);
+            return Pin().Fingerprint == entry.Fingerprint ? pending with { Status = result } : pending;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException
+            or JsonException or ArgumentException or FormatException or Renci.SshNet.Common.SshException
+            or System.Net.Sockets.SocketException or TimeoutException) { return pending; }
+    }
+}

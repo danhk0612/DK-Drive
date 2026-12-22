@@ -106,7 +106,7 @@ internal static class SftpCreate
         return Confirmation.Confirmed;
     }
 
-    static PrivateKeyFile? OpenKey(string path, string secret)
+    internal static PrivateKeyFile? OpenKey(string path, string secret)
     {
         if (path.Length == 0) return null;
         try { return new PrivateKeyFile(path, secret); }
@@ -136,6 +136,25 @@ internal static class SftpCreate
         }
     }
 
+    internal static void ConfigureClient(SftpClient client, MountPlan plan, Profile p, ServerIdentity pin,
+        Action<MountPlan.ReadHostKeyFailure>? rejected = null)
+    {
+        var key = Convert.FromBase64String(pin.PublicKey);
+        var timeout = TimeSpan.FromSeconds(p.Timeout > 0 ? p.Timeout : 15);
+        client.ConnectionInfo.Timeout = client.OperationTimeout = timeout;
+        var algorithms = client.ConnectionInfo.HostKeyAlgorithms;
+        foreach (var name in algorithms.Keys.ToArray())
+            if (pin.Algorithm == "ssh-rsa" ? name is not ("rsa-sha2-512" or "rsa-sha2-256") : name != pin.Algorithm)
+                algorithms.Remove(name);
+        if (algorithms.Count == 0) throw new MountPlan.ReadHostKeyFailure(false);
+        client.HostKeyReceived += (_, e) =>
+        {
+            var current = SavedKey(plan, p);
+            e.CanTrust = current == pin && CryptographicOperations.FixedTimeEquals(key, e.HostKey);
+            if (!e.CanTrust) rejected?.Invoke(new MountPlan.ReadHostKeyFailure(current != null));
+        };
+    }
+
     internal static void Create(MountPlan plan, Profile p, string secret, string value, bool folder,
         CancellationToken cancellation)
     {
@@ -143,8 +162,6 @@ internal static class SftpCreate
         string relative = RelativePath(p, value);
         var pin = SavedKey(plan, p) ?? throw new MountPlan.ReadHostKeyFailure(false);
         CheckPending(plan, p);
-        var key = Convert.FromBase64String(pin.PublicKey);
-        var timeout = TimeSpan.FromSeconds(p.Timeout > 0 ? p.Timeout : 15);
         bool submitted = false;
         MountPlan.ReadHostKeyFailure? trustFailure = null;
         try
@@ -153,18 +170,7 @@ internal static class SftpCreate
             using var client = privateKey == null
                 ? new SftpClient(p.Host.Trim('[', ']'), p.Port, p.User, secret)
                 : new SftpClient(p.Host.Trim('[', ']'), p.Port, p.User, privateKey);
-            client.ConnectionInfo.Timeout = client.OperationTimeout = timeout;
-            var algorithms = client.ConnectionInfo.HostKeyAlgorithms;
-            foreach (var name in algorithms.Keys.ToArray())
-                if (pin.Algorithm == "ssh-rsa" ? name is not ("rsa-sha2-512" or "rsa-sha2-256") : name != pin.Algorithm)
-                    algorithms.Remove(name);
-            if (algorithms.Count == 0) throw new MountPlan.ReadHostKeyFailure(false);
-            client.HostKeyReceived += (_, e) =>
-            {
-                var current = SavedKey(plan, p);
-                e.CanTrust = current == pin && CryptographicOperations.FixedTimeEquals(key, e.HostKey);
-                if (!e.CanTrust) trustFailure = new MountPlan.ReadHostKeyFailure(current != null);
-            };
+            ConfigureClient(client, plan, p, pin, error => trustFailure = error);
             client.Connect();
             cancellation.ThrowIfCancellationRequested();
             string working = p.Folder.StartsWith('/') ? "/" : client.WorkingDirectory;
