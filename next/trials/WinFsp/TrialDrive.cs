@@ -603,6 +603,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     protected virtual void Staged() { }
 #if WINFSP_DEV
     protected virtual void Saved(object node, string name, byte[] digest, bool eligible) { }
+    protected void RetireReceipt(string name) => receipts.BeginEdit(name);
 
     protected static void MarkFailedWrite(object handle)
     {
@@ -1655,6 +1656,13 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
 #endif
     static bool RenameCompared(FileStream cached, string path)
     {
+        // This Win32 call receives the name verbatim, without File.Move's
+        // extended path handling. Keep the verified handle for long names too.
+        if (path.Length >= 260 && !path.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            path = Path.GetFullPath(path);
+            path = path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..] : @"\\?\" + path;
+        }
         // FILE_RENAME_INFO: zero flags (no overwrite), null root handle,
         // byte count and the absolute UTF-16 name. Rename the handle we compared.
         const int FileRenameInfo = 3;
@@ -1808,11 +1816,23 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         Seal(node, f);
         return 0;
     }
+    // Capture the inputs under the volume lock. Only the receipt I/O may run
+    // outside it, and only while the host keeps this path reserved.
+    protected virtual byte[] SealReceipt(string name, FileStream file, string baseline, SftpEditBase evidence) =>
+        receipts.Seal(name, file, baseline, evidence);
+
     void Seal(Node node, FileStream file)
     {
         // A failed commit must not be retried by a no-op open or a rename.
         node.Save = SaveState.Unconfirmed;
-        var digest = receipts.Seal(node.Name, file, OriginParent(node.Name)?.Files.GetValueOrDefault(node.Name), node.EditBase);
+        var digest = SealReceipt(node.Name, file, OriginParent(node.Name)?.Files.GetValueOrDefault(node.Name), node.EditBase);
+#if WINFSP_DEV
+        if (node.WriteFailed || !node.Linked)
+        {
+            RetireReceipt(node.Name);
+            return;
+        }
+#endif
         if (node.Writers.ContainsKey(file)) node.Writers[file] = false;
         node.Save = SaveState.Clean;
 #if WINFSP_DEV

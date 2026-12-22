@@ -655,6 +655,16 @@ if (args is ["--verify-explorer-writes"])
     ExplorerWriteChecks.Run();
     return;
 }
+if (args is ["--verify-retention"])
+{
+    VerifiedRetentionChecks.Run();
+    return;
+}
+if (args is ["--verify-bulk-stop"])
+{
+    BulkStopChecks.Run();
+    return;
+}
 if (args is ["--many-folders"])
 {
     FolderChecks.Run();

@@ -5,7 +5,7 @@ namespace DKDrive;
 internal static class ExplorerSave
 {
     internal static bool Publish(MountPlan plan, Profile profile, string secret, ServerIdentity pin,
-        string name, byte[] digest, CancellationToken token)
+        string name, byte[] digest, VerifiedRetention retention, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (profile.Protocol != "SFTP" || profile.ReadOnly || profile.Id == Guid.Empty ||
@@ -31,6 +31,7 @@ internal static class ExplorerSave
         if (edit is not { Complete: true, Receipt: { } receipt, InspectedHash: { } hash,
             PreviousEdit: false, Variant: null } || !hash.SequenceEqual(digest)) return false;
 
+        Guid completed = Guid.Empty;
         if (receipt.Baseline == Convert.ToHexString(hash))
         {
             // Saving unchanged bytes does not warrant a server replacement.
@@ -38,7 +39,7 @@ internal static class ExplorerSave
                 SftpEditBase.TryCapture(plan, profile, secret, pin, name, receipt.Baseline, token) != receipt.EditBase)
                 return false;
         }
-        else if (!SftpSend.SendClosed(plan, profile, secret, edit, pin, token)) return false;
+        else if (!SftpSend.SendClosed(plan, profile, secret, edit, pin, token, id => completed = id)) return false;
 
         // Preserve a closed copy outside the pending tree. Do not retire a later
         // save that appeared at the same path while verification was in flight.
@@ -47,6 +48,9 @@ internal static class ExplorerSave
         Directory.CreateDirectory(Path.GetDirectoryName(archive)!);
         RecoveryItem.CheckWorkPath(plan.Root, archive);
         RecoveryItem.CheckWorkPath(plan.Root, path);
-        return TrialDrive.ArchiveVerified(held, path, hash, archive, token);
+        if (!TrialDrive.ArchiveVerified(held, path, hash, archive, token)) return false;
+        // An unchanged save has no separate confirmed request snapshot.
+        if (completed != Guid.Empty) retention.Record(completed, archive, hash, held);
+        return true;
     }
 }

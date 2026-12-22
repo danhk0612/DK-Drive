@@ -29,6 +29,8 @@ record Profile
     public bool Network { get; init; } = true;
     public int Port { get; init; } = 22;
     public int SizeGB { get; init; } = 10;
+    public int VerifiedGB { get; init; } = 10;
+    public int VerifiedDays { get; init; } = 30;
     public int Hours { get; init; } = 1;
     public int WriteBack { get; init; } = 1;
     public int DirTime { get; init; } = 30;

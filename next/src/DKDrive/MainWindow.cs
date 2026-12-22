@@ -269,6 +269,17 @@ sealed partial class MainWindow : Window
                 gear.AccessibleDescription = "연결을 해제한 후 설정을 변경하세요.";
             }
 #if WINFSP_DEV
+            if (!display.Busy && mounts.TryGetValue(p.Id, out var session) && session.CanCancelWrites)
+            {
+                const string hint = "우클릭 또는 Shift+F10으로 이번 연결의 서버 반영을 중지합니다.";
+                var stop = new ContextMenuStrip();
+                stop.Items.Add("자동 전송 중지 및 대기 작업 취소…", null, (_, _) =>
+                    BeginInvoke(() => StopExplorerWrites(p, session)));
+                action.ContextMenuStrip = stop;
+                action.Disposed += (_, _) => stop.Dispose();
+                action.AccessibleDescription = hint;
+                Tips.SetToolTip(action, display.Notice + "\n" + hint);
+            }
             if (!display.Busy && CanManageServer(p))
             {
                 var menu = new ContextMenuStrip();
@@ -348,6 +359,21 @@ sealed partial class MainWindow : Window
         profiles.Contains(p) && !online.Contains(p.Id) && !mounts.ContainsKey(p.Id) &&
         !retryAt.ContainsKey(p.Id);
 
+    void StopExplorerWrites(Profile p, Mount session)
+    {
+        bool Current() => !quitting && !busy.Contains(p.Id) && mounts.GetValueOrDefault(p.Id) == session &&
+            session.CanCancelWrites;
+        if (!Current()) return;
+        string message = $"{p.Drive}  이번 연결에서 자동 전송을 중지할까요?\n\n" +
+            "대기 중인 서버 작업을 취소하고 이후 편집은 PC에만 저장합니다. " +
+            "이미 실행 중인 작업은 서버에 반영될 수 있습니다. 연결 해제 후 복구 확인과 파일 작업 기록을 확인하세요.";
+        if (MessageBox.Show(this, message, "DK-Drive · 자동 전송 중지", MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes || !Current()) return;
+        session.CancelWrites();
+        Notice(p, session.EditStatus);
+        Render();
+    }
+
     void ConnectExplorer(Profile p)
     {
         bool Available() => Enabled && Visible && !busy.Contains(p.Id) && !p.ReadOnly &&
@@ -359,7 +385,7 @@ sealed partial class MainWindow : Window
             "서버 파일의 이름 변경과 이동도 반영하며, 삭제한 파일은 같은 폴더에 다른 이름으로 보관합니다.\n\n" +
             "다른 사람이 동시에 수정하지 않는 폴더에서 사용하세요. PC 저장 후에도 전송 상태를 확인하세요. " +
             "충돌이나 실패가 있으면 연결을 해제하고 복구 확인 또는 파일 작업 기록을 확인하세요.\n\n" +
-            "다시 연결할 때는 이 옵션이 해제됩니다.";
+            "‘연결 끊기’ 버튼 우클릭으로 자동 전송을 중지할 수 있습니다. 다시 연결할 때는 이 옵션이 해제됩니다.";
         if (MessageBox.Show(this, message, "DK-Drive · 탐색기 서버 반영", MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes && Available())
             Toggle(p, explorerWrites: true);

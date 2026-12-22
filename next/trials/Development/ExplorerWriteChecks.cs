@@ -27,6 +27,12 @@ internal static class ExplorerWriteChecks
                 File.ReadAllBytes(archived) is [18], "archive collision");
             Check(TrialDrive.ArchiveVerified(current, path, digest, archived + ".new", default) &&
                 !File.Exists(path) && File.ReadAllBytes(archived + ".new") is [17], "verified archive");
+            string deep = temp.FullName;
+            while (deep.Length < 280) deep = Path.Combine(deep, "nested-folder");
+            Directory.CreateDirectory(deep);
+            var longer = Path.Combine(deep, "long.txt");
+            Check(TrialDrive.ArchiveVerified(current, archived + ".new", digest, longer, default) &&
+                File.ReadAllBytes(longer) is [17], "long verified archive");
         }
         finally { temp.Delete(true); }
         Console.WriteLine("PASS archive verified handle");

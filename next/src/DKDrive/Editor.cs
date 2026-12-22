@@ -346,6 +346,19 @@ sealed class Editor : Window
         note.Font = new Font("Segoe UI", 9.75f);
         note.ForeColor = Gray(185);
         var requestRow = Line("파일당 요청", (requests, 82), (note, 0), (restore, 128));
+#if WINFSP_DEV
+        var verifiedSize = Number(p.VerifiedGB is >= 1 and <= Performance.Maximum ? p.VerifiedGB : 10, 1);
+        var verifiedDays = Number(p.VerifiedDays is >= 1 and <= Performance.Maximum ? p.VerifiedDays : 30, 1);
+        var verifiedRow = Pair("중복본 (GiB)", verifiedSize, "중복본 보존 (일)", verifiedDays);
+        const string verifiedTip = "탐색기 서버 반영으로 새로 전송을 완료한 PC 중복 사본에만 적용됩니다.\n" +
+            "용량이나 보존 기간을 넘으면 내용이 같은 보호 사본을 확인한 뒤 자동 정리합니다.\n" +
+            "기존 보관본과 미확인·복구용 사본은 유지합니다. 전체 디스크 사용량은 한도를 넘을 수 있습니다.";
+        foreach (Control field in verifiedRow.Controls)
+        {
+            field.AccessibleDescription = verifiedTip;
+            Tips.SetToolTip(field, verifiedTip);
+        }
+#endif
         var advanced = new Panel { Dock = DockStyle.Fill, AutoScroll = true, TabIndex = basic, Name = "Advanced" };
         var details = body.Controls.Cast<Control>().Where(r => r.TabIndex >= basic).ToArray();
         foreach (var line in details)
@@ -388,7 +401,7 @@ sealed class Editor : Window
             sizeRow.SetColumnSpan(sizeRow.Controls[2], pc ? 2 : 1);
             modeRow.Controls[2].Text = pc ? "복구 시 서버에서 다시 읽기" : "캐시 모드";
             sizeRow.Controls[2].Text = pc ? "미전송 파일은 PC에 보존" : "보존 시간 (시간)";
-            scope.Text = pc ? "자동 전송 안 함" : "서버 전송 안 함";
+            scope.Text = pc ? "기본 연결은 자동 전송 안 함" : "서버 전송 안 함";
             mode.AccessibleDescription = pc ? readOnly : null;
             Tips.SetToolTip(mode, mode.AccessibleDescription);
             cache.AccessibleDescription =
@@ -549,16 +562,21 @@ sealed class Editor : Window
             int frame = Height - ClientSize.Height;
             int availableHeight = (logicalWorkArea is Size work ? Px(work.Height) : screen.Height) - frame - Px(12);
             int fixedHeight = body.Padding.Vertical + footer.Height;
-            int detailMinimum = expanded ? advanced.Controls.Count * Px(32) : 0;
+            int detailRows = advanced.Controls.Count;
+#if WINFSP_DEV
+            verifiedRow.Visible = s;
+            if (!s) detailRows--;
+#endif
+            int detailMinimum = expanded ? detailRows * Px(32) : 0;
             int rowHeight = Math.Clamp((availableHeight - fixedHeight - detailMinimum) / lines, Px(32), Px(39));
             expand.Height = Math.Min(Px(34), rowHeight);
             foreach (Control line in body.Controls) if (line != advanced) line.Height = rowHeight;
             int basics = fixedHeight + lines * rowHeight;
             int room = availableHeight - basics;
-            int visibleRows = Math.Clamp(room / Px(32), 1, advanced.Controls.Count);
+            int visibleRows = Math.Clamp(room / Px(32), 1, detailRows);
             int detailHeight = Math.Clamp(room / visibleRows, Px(32), Px(39));
             foreach (Control line in advanced.Controls) line.Height = detailHeight;
-            int details = detailHeight * advanced.Controls.Count;
+            int details = detailHeight * detailRows;
             advanced.Visible = expanded;
             advanced.AutoScrollMinSize = new Size(0, details);
             MinimumSize = new Size(Px(628), Px(345));
@@ -756,6 +774,8 @@ sealed class Editor : Window
                 Https = scheme.Text == "HTTPS",
 #if WINFSP_DEV
                 ReadOnly = !Sftp() || !manualSend.Checked,
+                VerifiedGB = Sftp() ? (int)verifiedSize.Value : p.VerifiedGB,
+                VerifiedDays = Sftp() ? (int)verifiedDays.Value : p.VerifiedDays,
 #else
                 ReadOnly = true,
 #endif

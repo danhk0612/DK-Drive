@@ -326,6 +326,7 @@ sealed partial class MainWindow
                     }
                     continue;
                 }
+                mount.CheckRetention();
                 var editStatus = mount.EditStatus;
                 if (notices.GetValueOrDefault(id) is string current && current != editStatus &&
                     (current.StartsWith("PC 편집") || current.StartsWith("탐색기") ||

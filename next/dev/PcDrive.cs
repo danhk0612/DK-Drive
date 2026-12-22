@@ -14,6 +14,9 @@ sealed partial class Mount
     internal void ReserveQuit() => pc?.ReserveQuit();
     internal void CancelQuit() => pc?.CancelQuit();
     internal bool WaitingForClose => pc?.WaitingForClose == true;
+    internal bool CanCancelWrites => pc?.CanCancelWrites == true;
+    internal void CancelWrites() => pc?.CancelWrites();
+    internal void CheckRetention() => pc?.CheckRetention();
     internal bool WatchDue => pc?.WatchDue == true;
     internal Task Polling { get; set; } = Task.CompletedTask;
     internal async Task PollOpenDirectories()
@@ -194,6 +197,7 @@ sealed partial class PcDrive : IDisposable
             ReadToken = CurrentReadToken,
             CaptureBase = CaptureBase,
             Publish = Writes == null ? null : Writes.Publish,
+            Retention = Writes?.Retention,
             PrepareMove = Writes == null ? null : Writes.Prepare,
             FetchInSession = (name, size, token) => Read(token,
                 cancel => reader.FetchSmall(name, size, remote, control, controlToken, cancel))
@@ -225,6 +229,7 @@ sealed partial class PcDrive : IDisposable
                 throw new IOException("WinFsp 연결 실패 · 드라이브 문자를 확인하세요.");
             notifications.Start();
             host = candidate;
+            volume!.StartMaintenance();
         }
         catch
         {
@@ -490,11 +495,14 @@ sealed partial class PcDrive : IDisposable
     public void ReserveQuit() => volume?.ReserveQuit();
     public void CancelQuit() => volume?.CancelQuit();
     public bool WaitingForClose => volume?.WaitingForClose == true;
+    public bool CanCancelWrites => volume?.CanCancelWrites == true && Attached;
+    public void CancelWrites() => volume?.CancelWrites();
+    public void CheckRetention() => volume?.StartMaintenance();
 
     public void Detach()
     {
         if (host == null) return;
-        if (!volume!.BeginStop()) throw new IOException(CloseWriter);
+        if (!volume!.BeginStop()) throw new IOException(volume.CanCancelWrites ? PendingOperation : CloseWriter);
         Pause();
         notifications?.Dispose();
         notifications = null;
@@ -986,7 +994,7 @@ sealed partial class PcDrive : IDisposable
             try
             {
                 if (active.Count != 0) throw new IOException(CloseWriter);
-                if (opening != 0 || busyPaths.Count != 0) throw new IOException(PendingOperation);
+                if (opening != 0 || busyPaths.Count != 0 || trimming) throw new IOException(PendingOperation);
                 quitPending = true;
             }
             finally { Monitor.Exit(gate); }
@@ -999,7 +1007,7 @@ sealed partial class PcDrive : IDisposable
             get
             {
                 if (!Monitor.TryEnter(gate)) return true;
-                try { return active.Count != 0 || busyPaths.Count != 0; }
+                try { return active.Count != 0 || busyPaths.Count != 0 || trimming; }
                 finally { Monitor.Exit(gate); }
             }
         }
@@ -1012,7 +1020,7 @@ sealed partial class PcDrive : IDisposable
             if (!Monitor.TryEnter(gate)) return false;
             try
             {
-                if (stopping || opening != 0 || Edited || Failed || openFiles != 0 || active.Count != 0 || busyPaths.Count != 0) return false;
+                if (stopping || opening != 0 || Edited || Failed || openFiles != 0 || active.Count != 0 || busyPaths.Count != 0 || trimming) return false;
                 stopping = true;
                 return true;
             }
@@ -1021,12 +1029,17 @@ sealed partial class PcDrive : IDisposable
 
         public bool BeginStop()
         {
-            lock (gate)
+            if (!Monitor.TryEnter(gate)) return false;
+            try
             {
-                if (active.Count != 0 || busyPaths.Count != 0) return false;
+                if (active.Count != 0 || busyPaths.Count != 0 || trimming) return false;
                 stopping = true;
+                // Pausing reads during a normal detach must not look like a
+                // cancelled transfer in the final status.
+                linkedSession?.Dispose();
                 return true;
             }
+            finally { Monitor.Exit(gate); }
         }
 
         public override int GetVolumeInfo(out Fsp.Interop.VolumeInfo info)
@@ -1096,7 +1109,10 @@ sealed partial class PcDrive : IDisposable
                 if (status == 0 && d is FileStream or byte[] or AttributesOnly) openFiles++;
                 if (status == 0 && d is FileStream { CanWrite: true } stream) active.Add(stream);
                 if (Publish != null && status == 0 && d is FileStream { CanWrite: true } writerFile)
+                {
                     writers.Add(writerFile, n);
+                    writerCounts[n] = writerCounts.GetValueOrDefault(n) + 1;
+                }
                 DrainReads();
                 return status;
             }
@@ -1118,6 +1134,7 @@ sealed partial class PcDrive : IDisposable
         {
             lock (gate)
             {
+                if ((flags & CleanupDelete) != 0) SuppressPartial(n);
                 try { base.Cleanup(n, d, raw, flags); }
                 finally { if (d is FileStream file) active.Remove(file); }
                 if (PrepareMove != null && (flags & CleanupDelete) != 0) CommitDelete(n);

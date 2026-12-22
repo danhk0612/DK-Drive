@@ -3,8 +3,9 @@ namespace DKDrive;
 // Exists only for one explicitly approved connection. No startup replay.
 internal sealed class ExplorerWrites(MountPlan plan, Profile profile, string secret, ServerIdentity pin)
 {
+    internal VerifiedRetention Retention { get; } = new(plan, profile);
     internal bool Publish(string name, byte[] digest, CancellationToken token) =>
-        ExplorerSave.Publish(plan, profile, secret, pin, name, digest, token);
+        ExplorerSave.Publish(plan, profile, secret, pin, name, digest, Retention, token);
 
     internal Func<bool> Prepare(string source, string? destination, string digest, CancellationToken token)
     {
@@ -19,18 +20,65 @@ sealed partial class PcDrive
     internal sealed partial class EditVolume
     {
         internal Func<string, byte[], CancellationToken, bool>? Publish { get; init; }
+        internal VerifiedRetention? Retention { get; init; }
         internal Func<string, string?, string, CancellationToken, Func<bool>>? PrepareMove { get; init; }
         readonly Dictionary<FileStream, object> writers = [];
+        readonly Dictionary<object, int> writerCounts = [];
         readonly Dictionary<object, (string Name, byte[] Digest, CancellationToken Token)> sealedEdits = [];
         readonly HashSet<string> busyPaths = new(StringComparer.OrdinalIgnoreCase);
         readonly SemaphoreSlim publishing = new(1);
+        readonly CancellationTokenSource writeStop = new();
+        CancellationTokenSource? linkedSession;
+        CancellationToken WriteToken() =>
+            (linkedSession ??= CancellationTokenSource.CreateLinkedTokenSource(writeStop.Token,
+                ReadToken?.Invoke() ?? default)).Token;
+        internal bool CanCancelWrites => Publish != null && !writeStop.IsCancellationRequested &&
+            linkedSession?.IsCancellationRequested != true;
+        internal void CancelWrites()
+        {
+            if (!CanCancelWrites) return;
+            review = true;
+            _ = writeStop.CancelAsync();
+            // A running SFTP call can be waiting for its I/O timeout. Release
+            // unrelated pending paths without waiting for that call or the UI.
+            _ = Task.Run(() =>
+            {
+                while (true)
+                {
+                    lock (gate)
+                    {
+                        if (!queue.TryDequeue(out var item)) return;
+                        FinishWork(item, false);
+                    }
+                }
+            });
+        }
+        sealed record Work(string Name, CancellationToken Token, Func<CancellationToken, bool> Apply, object? WriterNode)
+        {
+            internal CancellationTokenSource? Active;
+            internal bool Suppressed;
+        }
+        readonly Queue<Work> queue = new();
+        readonly Dictionary<object, Work> submissions = [];
+        bool worker;
+        long nextMaintenance;
+        CancellationTokenSource? trimStop;
+        volatile bool trimming;
+        volatile bool retentionDeferred;
+        volatile string? retentionUsage;
         volatile bool review;
         volatile int pendingWrites;
         internal string? ExplorerStatus => Publish == null ? null :
+            !CanCancelWrites ? pendingWrites > 0
+                ? $"탐색기 반영 확인 필요 · 중지 중 · 남은 경로 {pendingWrites}개"
+                : "탐색기 반영 확인 필요 · 자동 전송 중지 · PC 사본 확인" :
+            pendingWrites > 0 ? $"탐색기 서버 반영 중 · 처리 경로 {pendingWrites}개" + (review ? " · 복구 확인 필요" : "") :
             review || Failed ? "탐색기 반영 확인 필요 · 복구 및 파일 작업 기록 확인" :
-            pendingWrites > 0 ? "탐색기 서버 반영 중" :
+            trimming ? "탐색기 · 전송 완료 사본 확인 중" :
             LastSpaceIssue == SpaceIssue.Cache ? "탐색기 · " + CacheWarning :
-            LastSpaceIssue == SpaceIssue.Disk ? "탐색기 · " + DiskWarning : "탐색기 서버 반영 모드";
+            LastSpaceIssue == SpaceIssue.Disk ? "탐색기 · " + DiskWarning :
+            retentionDeferred ? "탐색기 · 전송 완료 사본 정리 보류" + retentionUsage :
+            "탐색기 서버 반영 모드" + retentionUsage;
 
         bool BusyPath(string raw) => busyPaths.Count != 0 && busyPaths.Contains(raw.TrimStart('\\'));
         void FailedWrite(object node, object descriptor)
@@ -38,6 +86,32 @@ sealed partial class PcDrive
             if (Publish == null || descriptor is not FileStream writer || !writers.ContainsKey(writer)) return;
             MarkFailedWrite(node);
             review = true;
+        }
+
+        void SuppressPartial(object node)
+        {
+            // A separate handle can report deletion after the last writer has
+            // closed. A reused path must never cancel another node's save.
+            if (submissions.TryGetValue(node, out var submitted))
+            {
+                review = submitted.Suppressed = true;
+                if (submitted.Active != null) _ = submitted.Active.CancelAsync();
+                return;
+            }
+            if (Publish == null || !writerCounts.ContainsKey(node)) return;
+            MarkFailedWrite(node);
+            review = true;
+            if (!sealedEdits.Remove(node, out var edit)) return;
+            try { RetireReceipt(edit.Name); }
+            finally { Release(edit.Name); }
+        }
+
+        protected override byte[] SealReceipt(string name, FileStream file, string? baseline, SftpEditBase? evidence)
+        {
+            if (Publish == null) return base.SealReceipt(name, file, baseline, evidence);
+            Reserve(name);
+            try { return VerifyOutsideGate(() => base.SealReceipt(name, file, baseline, evidence)); }
+            finally { Release(name); }
         }
         void Reserve(string name)
         {
@@ -53,11 +127,11 @@ sealed partial class PcDrive
         protected override void Saved(object node, string name, byte[] digest, bool eligible)
         {
             if (Publish == null) return;
-            if (!eligible || Offline || p.ReadOnly || SftpCreate.Reserved(name))
+            if (!eligible || !CanCancelWrites || Offline || p.ReadOnly || SftpCreate.Reserved(name))
             { review = true; return; }
             try
             {
-                sealedEdits.Add(node, (name, digest, ReadToken?.Invoke() ?? default));
+                sealedEdits.Add(node, (name, digest, WriteToken()));
                 Reserve(name);
             }
             catch (IOException) { review = true; }
@@ -67,52 +141,137 @@ sealed partial class PcDrive
         // safely acquire the deny-write handle required by the transfer store.
         void Closed(object node, object file)
         {
-            if (!writers.Remove((FileStream)file) || writers.ContainsValue(node) ||
-                !sealedEdits.Remove(node, out var edit)) return;
-            RunBackground(edit.Name, edit.Token, () => Publish!(edit.Name, edit.Digest, edit.Token));
+            if (!writers.Remove((FileStream)file) || --writerCounts[node] != 0) return;
+            writerCounts.Remove(node);
+            if (!sealedEdits.Remove(node, out var edit)) return;
+            RunBackground(edit.Name, edit.Token, token => Publish!(edit.Name, edit.Digest, token), node);
         }
 
-        void RunBackground(string name, CancellationToken token, Func<bool> work, bool deletion = false)
+        void RunBackground(string name, CancellationToken token, Func<CancellationToken, bool> work, object? writerNode)
         {
-            _ = Task.Run(async () =>
+            var entry = new Work(name, token, work, writerNode);
+            if (writerNode != null) submissions.Add(writerNode, entry);
+            if (!CanCancelWrites || token.IsCancellationRequested)
             {
+                FinishWork(entry, false);
+                return;
+            }
+            queue.Enqueue(entry);
+            if (trimStop != null) _ = trimStop.CancelAsync();
+            StartWorker();
+        }
+
+        internal void StartMaintenance()
+        {
+            if (Retention == null || !CanCancelWrites || !Monitor.TryEnter(gate)) return;
+            try
+            {
+                if (!stopping && !quitPending && !worker && Environment.TickCount64 >= nextMaintenance)
+                    StartWorker();
+            }
+            finally { Monitor.Exit(gate); }
+        }
+
+        void StartWorker()
+        {
+            if (worker) return;
+            worker = true;
+            _ = Task.Run(ProcessQueue);
+        }
+
+        void ProcessQueue()
+        {
+            bool due = true;
+            while (true)
+            {
+                Work? entry;
+                lock (gate)
+                {
+                    if (!queue.TryDequeue(out entry))
+                    {
+                        if (!due || Retention == null || !CanCancelWrites || stopping || quitPending)
+                        { worker = false; return; }
+                        trimStop = CancellationTokenSource.CreateLinkedTokenSource(writeStop.Token);
+                        trimming = true;
+                    }
+                    else if (entry.Suppressed)
+                    {
+                        FinishWork(entry, false);
+                        continue;
+                    }
+                    else if (entry.WriterNode != null)
+                        entry.Active = CancellationTokenSource.CreateLinkedTokenSource(entry.Token);
+                }
+                if (entry == null)
+                {
+                    due = false;
+                    try
+                    {
+                        Retention!.Trim(trimStop!.Token);
+                        retentionDeferred = Retention.Deferred;
+                        retentionUsage = $" · 중복본 {Retention.ManagedBytes / 1048576d:N1} MiB";
+                    }
+                    catch (OperationCanceledException) { due = true; }
+                    catch (Exception) { retentionDeferred = true; }
+                    finally
+                    {
+                        lock (gate)
+                        {
+                            trimStop!.Dispose();
+                            trimStop = null;
+                            nextMaintenance = Environment.TickCount64 + (retentionDeferred ? 30000 : 60000);
+                            trimming = false;
+                        }
+                    }
+                    continue;
+                }
+                var token = entry.Active?.Token ?? entry.Token;
                 bool ok = false;
                 try
                 {
-                    await publishing.WaitAsync(token).ConfigureAwait(false);
-                    try { ok = work(); }
+                    writeStop.Token.ThrowIfCancellationRequested();
+                    publishing.Wait(token);
+                    try
+                    {
+                        token.ThrowIfCancellationRequested();
+                        ok = entry.Apply(token);
+                        due |= ok;
+                    }
                     finally { publishing.Release(); }
                 }
                 catch (Exception) { /* Keep the PC edit or journal for explicit review. */ }
-                finally
-                {
-                    lock (gate)
-                    {
-                        try
-                        {
-                            if (ok) Published(name);
-                            else
-                            {
-                                review = true;
-                                // Windows has already acknowledged the removal. Make a
-                                // surviving entry visible as an addition on refresh.
-                                if (deletion && snapshots.TryGetValue(Path.GetDirectoryName(name) ?? "", out var snapshot))
-                                {
-                                    EditableChildren(Path.GetDirectoryName(name) ?? "");
-                                    snapshot.Remove(name);
-                                    observations.Remove(name);
-                                }
-                                RequestRefresh();
-                            }
-                        }
-                        catch (Exception) { review = true; RequestRefresh(); }
-                        finally { Release(name); }
-                    }
-                }
-            });
+                finally { lock (gate) FinishWork(entry, ok); }
+            }
         }
 
-        bool Available(string raw) => !stopping && !quitPending && !Offline && !p.ReadOnly &&
+        void FinishWork(Work entry, bool ok)
+        {
+            string name = entry.Name;
+            if (entry.WriterNode != null) submissions.Remove(entry.WriterNode);
+            entry.Active?.Dispose();
+            try
+            {
+                if (ok) Published(name);
+                else
+                {
+                    review = true;
+                    // Windows acknowledged removal. Report any surviving file as an addition.
+                    string parent = Path.GetDirectoryName(name) ?? "";
+                    if (entry.Suppressed) RetireReceipt(name);
+                    if (entry.WriterNode == null && snapshots.TryGetValue(parent, out var snapshot))
+                    {
+                        EditableChildren(parent);
+                        snapshot.Remove(name);
+                        observations.Remove(name);
+                    }
+                    RequestRefresh();
+                }
+            }
+            catch (Exception) { review = true; RequestRefresh(); }
+            finally { Release(name); }
+        }
+
+        bool Available(string raw) => CanCancelWrites && !stopping && !quitPending && !Offline && !p.ReadOnly &&
             !preparing.Contains(raw) && !BusyPath(raw) && !SftpCreate.Reserved(raw);
 
         int MoveServer(object node, string from, string to, bool replace)
@@ -126,7 +285,7 @@ sealed partial class PcDrive
             Reserve(destination);
             try
             {
-                var token = ReadToken?.Invoke() ?? default;
+                var token = WriteToken();
                 var apply = VerifyOutsideGate(() => PrepareMove!(source, destination, digest, token));
                 if (ServerSource(node, from, out var current) != source || current != digest ||
                     Occupied(destination)) return STATUS_SHARING_VIOLATION;
@@ -151,13 +310,14 @@ sealed partial class PcDrive
         {
             lock (gate)
             {
+                SuppressPartial(n);
                 if (PrepareMove == null || !Available(raw) ||
                     ServerSource(n, raw, out var digest) is not { } name) return STATUS_ACCESS_DENIED;
                 removals.Remove(n);
                 Reserve(name);
                 try
                 {
-                    var token = ReadToken?.Invoke() ?? default;
+                    var token = WriteToken();
                     var apply = VerifyOutsideGate(() => PrepareMove(name, null, digest, token));
                     if (ServerSource(n, raw, out var current) != name || current != digest)
                         return STATUS_SHARING_VIOLATION;
@@ -180,7 +340,7 @@ sealed partial class PcDrive
                 digest != request.Digest || request.Token.IsCancellationRequested)
             { review = true; RequestRefresh(); return; }
             Reserve(request.Name);
-            RunBackground(request.Name, request.Token, request.Apply, deletion: true);
+            RunBackground(request.Name, request.Token, _ => request.Apply(), null);
         }
     }
 }
