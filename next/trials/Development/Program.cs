@@ -587,6 +587,16 @@ if (args is ["--verify-queue"])
     await QueuedReadChecks.Run();
     return;
 }
+if (args is ["--verify-cleanup"])
+{
+    CacheChecks.Concurrent();
+    return;
+}
+if (args is ["--verify-cache"])
+{
+    CacheChecks.Run();
+    return;
+}
 if (args is ["--verify-transfer"])
 {
     await TransferChecks.Run();

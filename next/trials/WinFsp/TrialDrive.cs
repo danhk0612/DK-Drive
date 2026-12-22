@@ -195,16 +195,18 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
 
     // Only delete through the verified handle, never through a path that
     // could have been reused. Even before the first cleanup the bytes may change.
-    bool RemoveRead(string path, Allocation copy)
+    bool RemoveRead(string path, Allocation copy, bool outsideGate = false)
     {
+        bool retry = copy.RetryDelete;
+        copy.RetryDelete = false; // Hide an in-flight retry from competing quota checks.
         try
         {
             RecoveryItem.CheckWorkPath(Parent(stage), path);
             using var file = new FileInfo(path).Create(FileMode.Open,
-                FileSystemRights.Read | FileSystemRights.Delete, copy.RetryDelete ? FileShare.None : FileShare.Read,
-                65536, FileOptions.SequentialScan, null);
+                FileSystemRights.Read | FileSystemRights.Delete, retry ? FileShare.None : FileShare.Read,
+                1, FileOptions.SequentialScan, null);
             if (copy.ReadId == null || Identity(file.SafeFileHandle) != copy.ReadId ||
-                Convert.ToHexString(SHA256.HashData(file)) != copy.ReadHash)
+                !(outsideGate ? VerifyRetired(file, copy.ReadHash) : MatchesRead(file, copy.ReadHash)))
             {
                 // Keep charging the unowned file, but never try to delete it again.
                 copy.RetryDelete = false;
@@ -257,6 +259,33 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     {
         if (allocations.Remove(path, out var allocation)) temporary -= allocation.Bytes;
     }
+    // Called only at a restartable download boundary. Never yield inside
+    // Fits, which also runs in the middle of edits and directory traversal.
+    protected void ReclaimForDownload(long size, int copies)
+    {
+        if (size < 0 || size > long.MaxValue - 4095) return;
+        long charge = Charge(size);
+        bool Needed() => charge <= (CacheLimit - used) / copies &&
+            temporary > CacheLimit - used - charge * copies;
+        if (!Needed()) return;
+        foreach (var (path, copy) in allocations.Where(p => p.Value.RetryDelete).ToArray())
+        {
+            if (!Needed()) return;
+            if (copy.Handles == 0 && copy.RetryDelete && allocations.GetValueOrDefault(path) == copy)
+                Retire(path, outsideGate: true);
+        }
+        if (!Needed()) return;
+        foreach (var (name, copy) in reads.ToArray())
+        {
+            if (!Needed()) return;
+            if (loaded.Contains(Parent(name)) || local.Contains(name) ||
+                reads.GetValueOrDefault(name) != copy ||
+                !allocations.TryGetValue(copy.Path, out var allocation) || allocation.Handles != 0) continue;
+            reads.Remove(name);
+            Retire(copy.Path, outsideGate: true);
+        }
+    }
+
     bool Fits(long bytes, int copies = 1)
     {
         long left = CacheLimit - used;
@@ -342,7 +371,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         if (Offline) throw new IOException("SFTP 폴더를 읽지 못했습니다.");
     }
     // Called only after the dispatcher stops. Staged edits and history stay intact.
-    internal void ReleaseReads()
+    internal virtual void ReleaseReads()
     {
         RetryRetiredReads();
         foreach (var file in reads.Values) Retire(file.Path);
@@ -415,7 +444,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     {
         entries.Remove(name);
         ForgetSmall(name);
-        if (reads.Remove(name, out var cached)) Retire(cached.Path);
+        if (reads.Remove(name, out var cached)) RetireListingRead(cached.Path);
         if (nodes.Remove(name, out var node)) node.Linked = false;
     }
 
@@ -596,7 +625,10 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         MetadataRequests++;
     }
 
-    protected void Retire(string path)
+    protected virtual void RetireListingRead(string path) => Retire(path);
+    protected virtual bool VerifyRetired(FileStream file, string expected) => MatchesRead(file, expected);
+
+    protected void Retire(string path, bool outsideGate = false)
     {
         // Each fetch owns a unique read-only cache file. Open handles allow
         // delete sharing, and continue reading their original version.
@@ -605,7 +637,8 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
             allocations.TryGetValue(path, out var allocation);
             if (allocation?.ReadHash != null)
             {
-                if (!RemoveRead(path, allocation)) return;
+                if (!RemoveRead(path, allocation, outsideGate)) return;
+                if (allocations.GetValueOrDefault(path) != allocation) return;
             }
             else File.Delete(path);
             if (allocation != null)
@@ -1050,8 +1083,10 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         }
     }
 
-    protected virtual bool VerifyRead(FileStream input, string expected) =>
-        Convert.ToHexString(SHA256.HashData(input)) == expected;
+    static bool MatchesRead(FileStream input, string expected) =>
+        Convert.ToHexString(RecoveryItem.BufferedHash(input)) == expected;
+
+    protected virtual bool VerifyRead(FileStream input, string expected) => MatchesRead(input, expected);
 
     // Hash the bytes copied from this handle, not a later reopen of the path.
     // A prior server revision may differ from this download after a refresh.
@@ -1216,9 +1251,9 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         // A rename or an external change must never substitute older bytes.
         if (node?.Seed is string seed && reads.GetValueOrDefault(node.Name)?.Path == seed)
         {
-            node.Seed = null;
             if (ReuseSeed(seed, source, path))
             {
+                node.Seed = null;
                 reads.Remove(node.Name);
                 ForgetCopy(seed);
                 return true;
@@ -1235,11 +1270,18 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         File.Move(pending, path);
         return true;
     }
-    static bool ReuseSeed(string seed, FileStream source, string path)
+    [DllImport("kernel32.dll")]
+    static extern bool SetFileInformationByHandle(SafeFileHandle file, int infoClass, byte[] info, uint size);
+
+    bool ReuseSeed(string seed, FileStream source, string path)
     {
         try
         {
-            using var cached = File.Open(seed, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (!allocations.TryGetValue(seed, out var copy) || copy.ReadId == null) return false;
+            RecoveryItem.CheckWorkPath(Parent(stage), seed);
+            using var cached = new FileInfo(seed).Create(FileMode.Open, FileSystemRights.Read | FileSystemRights.Delete,
+                FileShare.Read, 65536, FileOptions.SequentialScan, null);
+            if (Identity(cached.SafeFileHandle) != copy.ReadId) return false;
             if (source.Length != cached.Length) return false;
             byte[] left = new byte[65536], right = new byte[65536];
             int count;
@@ -1249,8 +1291,15 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                 if (!left.AsSpan(0, count).SequenceEqual(right.AsSpan(0, count))) return false;
             }
             if (cached.Position != cached.Length) return false;
-            File.Move(seed, path);
-            return true;
+            // FILE_RENAME_INFO: zero flags (no overwrite), null root handle,
+            // byte count and the absolute UTF-16 name. Rename the handle we compared.
+            const int FileRenameInfo = 3;
+            int lengthOffset = 2 * IntPtr.Size;
+            int nameOffset = lengthOffset + sizeof(uint);
+            byte[] info = new byte[nameOffset + (path.Length + 1) * sizeof(char)];
+            int bytes = System.Text.Encoding.Unicode.GetBytes(path, info.AsSpan(nameOffset));
+            BitConverter.TryWriteBytes(info.AsSpan(lengthOffset), bytes);
+            return SetFileInformationByHandle(cached.SafeFileHandle, FileRenameInfo, info, (uint)info.Length);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }

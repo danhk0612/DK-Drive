@@ -123,7 +123,11 @@ record RecoveryItem(string PathOnDisk, string Name, bool Complete, string Reason
     // the normal synchronous hashing path used by the transfer safety checks.
     internal static byte[] ReviewHash(Stream source, CancellationToken cancellation)
     {
-        if (!cancellation.CanBeCanceled) return SHA256.HashData(source);
+        return cancellation.CanBeCanceled ? BufferedHash(source, cancellation) : SHA256.HashData(source);
+    }
+
+    internal static byte[] BufferedHash(Stream source, CancellationToken cancellation = default)
+    {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(VerificationBufferSize);
         try

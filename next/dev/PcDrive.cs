@@ -666,7 +666,45 @@ sealed class PcDrive : IDisposable
 
         bool downloading;
         int copying;
-        protected override bool DiskReadActive => downloading || copying != 0;
+        bool cleaning;
+        readonly Queue<string> retired = new();
+        protected override bool DiskReadActive => downloading || copying != 0 || cleaning;
+        protected override void RetireListingRead(string path) => retired.Enqueue(path);
+
+        internal Action? BeforeRetiredHash { get; init; }
+        protected override bool VerifyRetired(FileStream file, string expected) =>
+            VerifyOutsideGate(() =>
+            {
+                BeforeRetiredHash?.Invoke();
+                return base.VerifyRetired(file, expected);
+            });
+
+        // Listing updates detach reads under gate. Only hash them once the
+        // callback has finished mutating the listing. Charges stay live until
+        // deletion succeeds and the last handle has closed.
+        void DrainReads(long size = -1, int copies = 1)
+        {
+            if (cleaning || (retired.Count == 0 && size < 0)) return;
+            cleaning = true;
+            try
+            {
+                while (retired.TryDequeue(out var path)) Retire(path, outsideGate: true);
+                if (size >= 0) ReclaimForDownload(size, copies);
+            }
+            finally
+            {
+                cleaning = false;
+                Monitor.PulseAll(gate);
+            }
+        }
+
+        internal override void ReleaseReads()
+        {
+            // The dispatcher has stopped. No volume gate is held here.
+            while (retired.TryDequeue(out var path)) Retire(path);
+            base.ReleaseReads();
+        }
+
         protected override bool VerifyRead(FileStream input, string expected) =>
             VerifyOutsideGate(() => base.VerifyRead(input, expected));
 
@@ -695,7 +733,10 @@ sealed class PcDrive : IDisposable
             opening++;
             try
             {
-                while (downloading && !stopping) Monitor.Wait(gate);
+                while ((downloading || cleaning) && !stopping) Monitor.Wait(gate);
+                if (stopping) throw new IOException("연결 종료 중");
+                if (!needed()) return null;
+                DrainReads(size, copies);
                 if (stopping) throw new IOException("연결 종료 중");
                 if (!needed()) return null;
                 RequireSpace(size, copies);
@@ -736,11 +777,19 @@ sealed class PcDrive : IDisposable
 
         public override int GetSecurityByName(string raw, out uint attrs, ref byte[] data)
         {
-            lock (gate) return base.GetSecurityByName(raw, out attrs, ref data);
+            lock (gate)
+            {
+                try { return base.GetSecurityByName(raw, out attrs, ref data); }
+                finally { DrainReads(); }
+            }
         }
         public override bool ReadDirectoryEntry(object n, object d, string pattern, string marker, ref object context, out string leaf, out Info info)
         {
-            lock (gate) return base.ReadDirectoryEntry(n, d, pattern, marker, ref context, out leaf, out info);
+            lock (gate)
+            {
+                try { return base.ReadDirectoryEntry(n, d, pattern, marker, ref context, out leaf, out info); }
+                finally { DrainReads(); }
+            }
         }
         public override int GetFileInfo(object n, object d, out Info info)
         {
@@ -842,7 +891,7 @@ sealed class PcDrive : IDisposable
                     return true;
                 }
                 catch (IOException) { return false; }
-                finally { opening--; }
+                finally { opening--; DrainReads(); }
             }
         }
 
@@ -954,6 +1003,7 @@ sealed class PcDrive : IDisposable
                 }
                 if (status == 0 && d is FileStream or byte[] or AttributesOnly) openFiles++;
                 if (status == 0 && d is FileStream { CanWrite: true } stream) active.Add(stream);
+                DrainReads();
                 return status;
             }
         }
@@ -964,7 +1014,8 @@ sealed class PcDrive : IDisposable
             {
                 if (stopping || quitPending || (opts & FILE_DIRECTORY_FILE) != 0 || (access & 6) == 0)
                 { n = d = normal = null; info = default; return STATUS_ACCESS_DENIED; }
-                return base.Create(raw, opts, access, attrs, security, alloc, out n, out d, out info, out normal);
+                try { return base.Create(raw, opts, access, attrs, security, alloc, out n, out d, out info, out normal); }
+                finally { DrainReads(); }
             }
         }
         public override void Cleanup(object n, object d, string raw, uint flags)
@@ -1004,6 +1055,7 @@ sealed class PcDrive : IDisposable
                         observations.Remove(old.Name);
                     ReportRename?.Invoke(from, to);
                 }
+                DrainReads();
                 return status;
             }
         }
