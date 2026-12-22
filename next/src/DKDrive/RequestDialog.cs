@@ -134,6 +134,7 @@ sealed class RequestDialog : Window
                     status.Text = selected.Id == null ? "요청 기록이 바뀌었습니다. 복구 창에서 다시 확인하세요." : selected.Status switch
                     {
                         SftpCreate.Confirmation.Confirmed => "조회 시점에 서버 파일과 요청 내용이 일치합니다.",
+                        SftpCreate.Confirmation.NameConflict => "이름 충돌 · 서버에서 대소문자와 끝의 점·공백을 확인하세요.",
                         SftpCreate.Confirmation.Changed => "서버 파일이 요청과 다릅니다. 두 파일을 유지합니다.",
                         _ => "전송 결과 미확인 · 요청과 PC 저장본을 유지합니다."
                     };

@@ -39,7 +39,9 @@ internal static class SftpCreate
 
     // A case-sensitive server can expose two entries that Windows cannot distinguish.
     // Compare the exact wire name as well. Never rewrite the requested path.
-    internal static bool NameMatches(IEnumerable<string> names, string leaf, bool present,
+    internal enum NameState { Unverified, Missing, Exact, Conflict }
+
+    internal static NameState InspectNames(IEnumerable<string> names, string leaf,
         CancellationToken cancellation = default)
     {
         cancellation.ThrowIfCancellationRequested();
@@ -48,30 +50,42 @@ internal static class SftpCreate
         {
             cancellation.ThrowIfCancellationRequested();
             if (!string.Equals(name.TrimEnd(' ', '.'), leaf, StringComparison.OrdinalIgnoreCase)) continue;
-            if (!present || found || name != leaf) return false;
+            if (found || name != leaf) return NameState.Conflict;
             found = true;
         }
         cancellation.ThrowIfCancellationRequested();
-        return found == present;
+        return found ? NameState.Exact : NameState.Missing;
     }
 
+    internal static bool NameMatches(IEnumerable<string> names, string leaf, bool present,
+        CancellationToken cancellation = default) =>
+        InspectNames(names, leaf, cancellation) == (present ? NameState.Exact : NameState.Missing);
+
     internal static bool CheckName(SftpClient client, string target, bool present,
-        CancellationToken cancellation = default)
+        CancellationToken cancellation = default) =>
+        InspectName(client, target, cancellation) == (present ? NameState.Exact : NameState.Missing);
+
+    internal static NameState InspectName(SftpClient client, string target, CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
-        if (!target.StartsWith('/') || !ValidFolder(target)) return false;
+        if (!target.StartsWith('/') || !ValidFolder(target)) return NameState.Unverified;
         int slash = target.LastIndexOf('/');
         string parent = slash == 0 ? "/" : target[..slash];
         string leaf = target[(slash + 1)..];
-        if (!ValidName(leaf)) return false;
+        if (!ValidName(leaf)) return NameState.Unverified;
         bool PlainDirectory(string path)
         {
             cancellation.ThrowIfCancellationRequested();
             var entry = client.Get(path);
             return entry.IsDirectory && !entry.IsSymbolicLink;
         }
-        return CheckDirectory(parent, PlainDirectory, () =>
-            NameMatches(client.ListDirectory(parent).Select(file => file.Name), leaf, present, cancellation));
+        var state = NameState.Unverified;
+        bool stable = CheckDirectory(parent, PlainDirectory, () =>
+        {
+            state = InspectNames(client.ListDirectory(parent).Select(file => file.Name), leaf, cancellation);
+            return true;
+        });
+        return stable ? state : NameState.Unverified;
     }
 
     // Directory enumeration can outlive a change to the path that led to it.
@@ -90,7 +104,7 @@ internal static class SftpCreate
         return PlainParents() && inspect() && PlainParents();
     }
 
-    internal enum Confirmation { Unverified, Changed, Confirmed }
+    internal enum Confirmation { Unverified, Changed, Confirmed, NameConflict }
 
     // A read handle can still refer to an old file after another client replaces its name.
     // Each call to matches must reopen the path. This is an observation, not a lock.

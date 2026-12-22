@@ -36,6 +36,9 @@ public class SftpRecheckTests
         Assert.False(SftpCreate.NameMatches([], name, true));
         foreach (string alias in new[] { "문서.TXT", "문서.txt.", "문서.txt ", "문서.TXT. " })
         {
+            Assert.Equal(SftpCreate.NameState.Conflict, SftpCreate.InspectNames([alias], name));
+            Assert.Equal(SftpCreate.NameState.Conflict, SftpCreate.InspectNames([name, alias], name));
+            Assert.Equal(SftpCreate.NameState.Conflict, SftpCreate.InspectNames([alias, name], name));
             Assert.False(SftpCreate.NameMatches([alias], name, false));
             Assert.False(SftpCreate.NameMatches([alias], name, true));
             Assert.False(SftpCreate.NameMatches([name, alias], name, true));

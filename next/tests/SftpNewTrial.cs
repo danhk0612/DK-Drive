@@ -8,7 +8,8 @@ internal sealed partial class SftpPublishTrial
     NewFileRequest.Entry? request;
 
     // Explicit submit only. Recovery never calls this method.
-    internal static bool SubmitNew(MountPlan plan, Profile p, string secret, RecoveryItem item)
+    internal static bool SubmitNew(MountPlan plan, Profile p, string secret, RecoveryItem item,
+        Action<string>? beforeFinalCheck = null, Action? beforeNewRename = null)
     {
         var store = new NewFileRequest(plan, p);
         using var held = store.HoldCurrent(item);
@@ -23,7 +24,8 @@ internal sealed partial class SftpPublishTrial
                     VerificationClient = reader, requests = store
                 };
                 trial.request = new(trial.id, item.Name, path, Convert.ToHexString(item.InspectedHash!), pin.Fingerprint);
-                return trial.Publish(item.PathOnDisk);
+                return trial.Publish(item.PathOnDisk, beforeRename: () => beforeFinalCheck?.Invoke(trial.Upload),
+                    beforeNewRename: beforeNewRename);
             }));
     }
 

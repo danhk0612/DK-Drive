@@ -275,7 +275,7 @@ internal sealed partial class SftpPublishTrial
         MatchesVersion(client, target, originalAccess, baseline);
 
     public bool Publish(string recoveryCopy, Action? beforeBackup = null, Action? beforeRename = null,
-        Action? afterCreate = null)
+        Action? afterCreate = null, Action? beforeNewRename = null)
     {
         var check = VerificationClient;
         if (check == null || ReferenceEquals(client, check) || !check.IsConnected ||
@@ -314,7 +314,12 @@ internal sealed partial class SftpPublishTrial
             if (prepared == null || !check.IsConnected) return false;
             bool OriginalIntact(string path) => MatchesVersion(client, path, originalAccess, baseline!);
             if (!TryPublishNames(target, Upload, Backup, baseline != null, client.Exists, OriginalIntact, UploadIntact,
-                (from, to) => client.RenameFile(from, to, false), beforeBackup, beforeRename,
+                (from, to) =>
+                {
+                    // Let a second trial session claim the name after the final existence check.
+                    if (baseline == null) beforeNewRename?.Invoke();
+                    client.RenameFile(from, to, false);
+                }, beforeBackup, beforeRename,
                 () => SftpCreate.CheckName(client, target, false) &&
                     (request == null || requests!.Pin().Fingerprint == request.Fingerprint))) return false;
             if (request != null)

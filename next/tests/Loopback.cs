@@ -1100,6 +1100,11 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
                 File.Delete(interrupted);
                 await WindowsTests.CheckRequestReview(p, plan, secret, "서버 파일이 요청과 다릅니다");
                 Assert.Equal("other", File.ReadAllText(At("files/별도.txt")));
+                File.Move(At("files/별도.txt"), At("files/rename.tmp"));
+                File.Move(At("files/rename.tmp"), At("files/별도.TXT"));
+                Assert.Equal(SftpCreate.Confirmation.NameConflict, Reopen().Status);
+                await WindowsTests.CheckRequestReview(p, plan, secret, "이름 충돌");
+                Assert.Equal("other", File.ReadAllText(At("files/별도.TXT")));
                 File.Delete(pc.PathOnDisk);
                 File.Delete(Path.Combine(plan.CachePath(p), "stage", "별도.txt"));
                 Assert.Empty(PendingCache.ForReview(plan.WriteRoot(p), plan.CachePath(p)));

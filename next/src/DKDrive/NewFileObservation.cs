@@ -71,10 +71,15 @@ internal static class NewFileObservation
             token.ThrowIfCancellationRequested();
             return reader.Exists(name);
         }
-        return SftpCreate.ConfirmNew(
-            () => SftpCreate.CheckName(reader, path, true, token) && Exists(path) &&
+        var name = SftpCreate.NameState.Unverified;
+        bool Intact()
+        {
+            name = SftpCreate.InspectName(reader, path, token);
+            return name == SftpCreate.NameState.Exact && Exists(path) &&
                 !Exists(prefix + ".upload") && !Exists(prefix + ".original") &&
-                !Exists(prefix + ".a") && !Exists(prefix + ".b"),
+                !Exists(prefix + ".a") && !Exists(prefix + ".b");
+        }
+        var result = SftpCreate.ConfirmNew(Intact,
             () =>
             {
                 token.ThrowIfCancellationRequested();
@@ -88,5 +93,6 @@ internal static class NewFileObservation
                 if (before == null || after == null) throw new RecoveryChanged();
                 return before == access && after == access;
             });
+        return name == SftpCreate.NameState.Conflict ? SftpCreate.Confirmation.NameConflict : result;
     }
 }
