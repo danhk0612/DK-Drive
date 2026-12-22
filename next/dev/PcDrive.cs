@@ -673,6 +673,7 @@ sealed class PcDrive : IDisposable
         protected override void RetireListingRead(string path) => retired.Enqueue(path);
 
         internal Action? BeforeRetiredHash { get; init; }
+        internal Action<string, uint, uint, int>? TraceOpen { get; init; }
         protected override bool VerifyRetired(FileStream file, string expected) =>
             VerifyOutsideGate(() =>
             {
@@ -990,8 +991,16 @@ sealed class PcDrive : IDisposable
                 const uint openReparsePoint = 0x00200000;
                 const uint deleteAndWrite = (uint)(System.Security.AccessControl.FileSystemRights.Delete |
                     System.Security.AccessControl.FileSystemRights.WriteData);
-                if ((opts & openReparsePoint) != 0 && (access & deleteAndWrite) == deleteAndWrite)
-                { n = d = normal = null; info = default; return STATUS_ACCESS_DENIED; }
+                // Windows 11 retries without WriteData after ACCESS_DENIED.
+                // Match only the observed non-directory retry, not ordinary rename opens.
+                const uint retryOptions = 0x01200060;
+                const uint retryRights = 0x00130088;
+                if (((opts & openReparsePoint) != 0 && (access & deleteAndWrite) == deleteAndWrite) ||
+                    (opts == retryOptions && access == retryRights))
+                {
+                    TraceOpen?.Invoke(raw, opts, access, STATUS_ACCESS_DENIED);
+                    n = d = normal = null; info = default; return STATUS_ACCESS_DENIED;
+                }
                 // Two write opens of the same file must share one verified preview.
                 // Serialize preparation only, never the lifetime of a writer.
                 bool writer = (access & 6) != 0;
@@ -1014,6 +1023,7 @@ sealed class PcDrive : IDisposable
                         Monitor.PulseAll(gate);
                     }
                 }
+                TraceOpen?.Invoke(raw, opts, access, status);
                 if (status == 0 && d == null && (access & 1) != 0)
                 {
                     // FILE_LIST_DIRECTORY is also requested by directory watchers.

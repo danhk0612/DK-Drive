@@ -122,9 +122,10 @@ static void CheckInterruptedSave(string mode)
             var original = File.ReadAllBytes(receipts.Record("report.txt"));
             var replacement = File.ReadAllBytes(receipts.Record("draft.tmp"));
             const uint reparse = 0x00200000, deleteAndWrite = 0x10002;
-            foreach (uint access in new[] { deleteAndWrite, deleteAndWrite | 0x100081u })
+            foreach (var (opts, access) in new[] { (reparse, deleteAndWrite), (reparse, deleteAndWrite | 0x100081u),
+                (0x01200060u, 0x0013008Au), (0x01200060u, 0x00130088u) })
             {
-                int status = fs.Open(path, reparse, access, out var n, out var d, out _, out _);
+                int status = fs.Open(path, opts, access, out var n, out var d, out _, out _);
                 Check(status == Fsp.FileSystemBase.STATUS_ACCESS_DENIED && n == null && d == null,
                     "unsafe open was not rejected before issuing a handle");
             }

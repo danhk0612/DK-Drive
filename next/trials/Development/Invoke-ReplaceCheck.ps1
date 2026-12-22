@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)][ValidateSet('ntfs','edit')][string]$Kind,
-    [Parameter(Mandatory)][ValidateSet('plain','ignore','backup','backup-ignore','locked','backup-locked')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('plain','ignore','backup','backup-ignore','locked','backup-locked','source-locked','backup-source-locked','controls','restart')][string]$Mode,
     [Parameter(Mandatory)][string]$AppDirectory,
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_-]{1,48}$')][string]$RunId
 )

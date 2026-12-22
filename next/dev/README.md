@@ -92,6 +92,16 @@ dotnet run --project next/trials/Development/Development.csproj -c Release
 
 [공유 파일 처리 코드 검사](../trials/WinFsp/README.md)도 별도로 실행한다. 두 검사 모두 실제 Windows `File.Replace` 호환성을 판정하지 않는다.
 
+## 교체 시험 추가 조건
+
+기본 네 조건에 정상 응답한 격리 게스트에서만 다음 조건을 하나씩 실행한다. 각 조건에서 NTFS 대조를 먼저 확인한다.
+
+- `locked`와 `backup-locked`는 대상, `source-locked`와 `backup-source-locked`는 교체용 임시본에 읽기 핸들을 유지한다.
+- `controls`는 개별 이름 변경과 직접 저장 후 두 파일의 내용을 확인한다. 편집 볼륨에서는 덮어쓰기 전 사본도 검사한다.
+- `restart`는 편집 볼륨에서 교체 호출이 반환된 뒤 마운트 프로세스가 정상 해제 없이 종료 코드 73으로 끝난다. 드라이브 문자가 사라진 뒤 같은 작업 폴더로 새 프로세스를 시작해 두 파일의 복구와 내용을 검사한다. 재시작 기록은 `restored.txt`에 남는다. NTFS에서는 일반 교체만 대조한다.
+
+Windows 11 빌드 26200에서 편집 볼륨은 최초 열기와 권한을 줄인 재시도를 모두 거부했다. 이때 접근 거부와 원본 보존이 확인돼도 교체 저장은 여전히 미지원이다.
+
 ## 시험 순서
 
 1. 일반판에서 사용하지 않는 문자를 선택하고 SFTP 시험 폴더만 새로 등록한다. 개발판은 `%LOCALAPPDATA%\DK-Drive\Next-Development`에 프로필, 신뢰 정보와 캐시를 별도로 저장한다.

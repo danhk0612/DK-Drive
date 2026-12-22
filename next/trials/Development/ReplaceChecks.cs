@@ -9,6 +9,7 @@ using Microsoft.Win32;
 internal static class ReplaceChecks
 {
     const string Worker = "DK_VM_REPLACE_WORKER";
+    const int Interrupted = 73;
     const string Target = "report.txt", Draft = "draft.tmp", Backup = "report.bak";
 
     static void Check(bool condition, string reason)
@@ -52,7 +53,8 @@ internal static class ReplaceChecks
         try
         {
             Check(args is ["--vm-replace", "ntfs" or "edit",
-                "plain" or "ignore" or "backup" or "backup-ignore" or "locked" or "backup-locked", _], "invalid case");
+                "plain" or "ignore" or "backup" or "backup-ignore" or "locked" or "backup-locked" or
+                "source-locked" or "backup-source-locked" or "controls" or "restart", _], "invalid case");
             Check(Environment.GetEnvironmentVariable("DK_VM_REPLACE") == "isolated" &&
                 Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\BIOS", "SystemManufacturer", null)
                     is string maker && maker.StartsWith("VMware", StringComparison.OrdinalIgnoreCase), "isolated VMware guest required");
@@ -62,7 +64,7 @@ internal static class ReplaceChecks
             if (Environment.GetEnvironmentVariable(Worker) is string id)
             {
                 Check(args[1] == "edit" && Console.IsInputRedirected, "invalid worker");
-                return Host(Guid.ParseExact(id, "N"), temp, evidence);
+                return Host(Guid.ParseExact(id, "N"), temp, evidence, args[2] == "restart");
             }
             log = NewLog(Path.Combine(evidence, "log.txt"));
             Check(!Path.Exists(Path.Combine(evidence, "before")) && !Path.Exists(Path.Combine(evidence, "after")),
@@ -88,26 +90,55 @@ internal static class ReplaceChecks
                     command.ArgumentList.Add(typeof(ReplaceChecks).Assembly.Location);
                 foreach (var arg in args) command.ArgumentList.Add(arg);
                 command.Environment[Worker] = profile.Id.ToString("N");
-                using var child = Process.Start(command);
-                Log($"host pid={child.Id}");
-                string ready = child.StandardOutput.ReadLine();
-                Check(ready is { Length: 8 } && ready.StartsWith("READY ") && ready[6] is >= 'D' and <= 'Z' &&
-                    ready[7] == ':', "host failed to mount");
-                profile = profile with { Drive = ready[6..] };
-                string root = profile.Drive + @"\";
-                Log($"mounted {profile.Drive}");
-                try { Exercise(args[2], evidence, root, plan, profile, Log); }
-                finally
+                Mounted(false);
+                if (args[2] == "restart") Mounted(true);
+
+                void Mounted(bool restore)
                 {
                     Guard(evidence);
-                    Log("begin detach");
-                    child.StandardInput.WriteLine("stop");
-                    child.WaitForExit();
-                    Guard(evidence);
-                    Check(child.ExitCode == 0 && child.StandardOutput.ReadLine() == "STOPPED", "host did not stop cleanly");
-                    Check(SpinWait.SpinUntil(() => !Environment.GetLogicalDrives().Contains(root,
-                        StringComparer.OrdinalIgnoreCase), TimeSpan.FromSeconds(3)), "drive still mounted");
-                    Log("detached, no drive letter remains");
+                    using var child = Process.Start(command);
+                    Log($"host pid={child.Id}");
+                    child.StandardInput.WriteLine(restore ? "restore" : "fresh");
+                    string ready = child.StandardOutput.ReadLine();
+                    Check(ready is { Length: 8 } && ready.StartsWith("READY ") && ready[6] is >= 'D' and <= 'Z' &&
+                        ready[7] == ':', "host failed to mount");
+                    profile = profile with { Drive = ready[6..] };
+                    string root = profile.Drive + @"\";
+                    Log($"mounted {profile.Drive}");
+                    bool interrupt = false;
+                    try
+                    {
+                        if (restore)
+                        {
+                            Check(new DriveInfo(root).VolumeLabel == profile.Name, "wrong restored volume");
+                            foreach (string name in new[] { Target, Draft })
+                            {
+                                Guard(evidence);
+                                Check(File.ReadAllBytes(Path.Combine(root, name)).SequenceEqual(
+                                    File.ReadAllBytes(Path.Combine(evidence, "before", "visible", name))), "restore mismatch");
+                            }
+                            Check(!File.Exists(Path.Combine(root, Backup)), "unexpected restored backup");
+                            Log("verified restart and both file contents");
+                        }
+                        else
+                        {
+                            Exercise(args[2], evidence, root, plan, profile, Log);
+                            interrupt = args[2] == "restart";
+                        }
+                    }
+                    finally
+                    {
+                        Guard(evidence);
+                        Log(interrupt ? "begin simulated host exit" : "begin detach");
+                        child.StandardInput.WriteLine(interrupt ? "interrupt" : "stop");
+                        child.WaitForExit();
+                        Guard(evidence);
+                        if (interrupt) Check(child.ExitCode == Interrupted, "unexpected host exit");
+                        else Check(child.ExitCode == 0 && child.StandardOutput.ReadLine() == "STOPPED", "host did not stop cleanly");
+                        Check(SpinWait.SpinUntil(() => !Environment.GetLogicalDrives().Contains(root,
+                            StringComparer.OrdinalIgnoreCase), TimeSpan.FromSeconds(3)), "drive still mounted");
+                        Log("detached, no drive letter remains");
+                    }
                 }
             }
             Log("PASS");
@@ -128,12 +159,15 @@ internal static class ReplaceChecks
         Id = id, Name = "DK-" + id.ToString("N")[..16], Host = "test.invalid", User = "test"
     };
 
-    static int Host(Guid id, string temp, string evidence)
+    static int Host(Guid id, string temp, string evidence, bool restart)
     {
-        using var trace = NewLog(Path.Combine(evidence, "callbacks.txt"));
+        string start = Console.ReadLine();
+        bool restore = start == "restore" && restart;
+        Check(restore || start == "fresh", "invalid worker start");
+        using var trace = NewLog(Path.Combine(evidence, restore ? "restored.txt" : "callbacks.txt"));
         void Trace(string text) { lock (trace) trace.WriteLine($"{DateTime.UtcNow:O} {text}"); }
         var plan = Plan(temp, id);
-        Check(!Path.Exists(plan.Root), "worker directory already exists");
+        Check(Path.Exists(plan.Root) == restore, "unexpected worker directory");
         var occupied = Environment.GetLogicalDrives();
         string drive = Enumerable.Range('D', 23).Reverse().Select(c => (char)c + ":")
             .First(d => !occupied.Contains(d + @"\", StringComparer.OrdinalIgnoreCase));
@@ -144,9 +178,17 @@ internal static class ReplaceChecks
             Directory.CreateDirectory(Path.Combine(state, "history")).FullName, receipts,
             dir => { Trace("list " + dir); return []; }, (_, _, _) => throw new IOException("unexpected fetch"), p)
         {
+            TraceOpen = (name, options, rights, status) =>
+                Trace($"open {name} opts={options:X8} rights={rights:X8} status={status:X8}"),
             ReportChanges = changes => Trace($"changes {changes.Length}"),
             ReportRename = (from, to) => Trace($"rename {from} -> {to}")
         };
+        if (restore)
+        {
+            var items = PendingCache.ForReview(plan.WriteRoot(p), state);
+            Check(items.Count == 2 && PcDrive.CanResume(plan, p, items), "restart cannot resume");
+            volume.RestoreLocal(items);
+        }
         volume.LoadRoot();
         Guard(evidence);
         using var host = new FileSystemHost(volume)
@@ -158,7 +200,14 @@ internal static class ReplaceChecks
         Console.WriteLine("READY " + drive);
         // An unexpected parent exit is not permission to send an unmount
         // to a potentially wedged volume. Wait for guest containment.
-        if (Console.ReadLine() != "stop") Thread.Sleep(Timeout.Infinite);
+        string end = Console.ReadLine();
+        if (end == "interrupt" && restart && !restore)
+        {
+            Guard(evidence);
+            Trace("exit without unmount");
+            Environment.Exit(Interrupted);
+        }
+        if (end != "stop") Thread.Sleep(Timeout.Infinite);
         Guard(evidence);
         Check(volume.BeginStop(), "open writer");
         Guard(evidence);
@@ -197,6 +246,7 @@ internal static class ReplaceChecks
         bool backup = mode.StartsWith("backup"), locked = mode.EndsWith("locked");
         bool ignore = mode is "ignore" or "backup-ignore";
 
+        const string moved = "renamed.tmp";
         Dictionary<string, string> Capture(string phase, string folder, string group)
         {
             Guard(evidence);
@@ -206,7 +256,8 @@ internal static class ReplaceChecks
             {
                 Guard(evidence);
                 string name = Path.GetRelativePath(folder, path);
-                if (group == "visible") Check(name is Target or Draft or Backup, "unexpected visible file");
+                if (group == "visible") Check(name is Target or Draft or Backup ||
+                    (mode == "controls" && phase == "after" && name == moved), "unexpected visible file");
                 byte[] bytes = File.ReadAllBytes(path);
                 string copy = Path.Combine(destination, name);
                 Directory.CreateDirectory(Path.GetDirectoryName(copy));
@@ -238,11 +289,30 @@ internal static class ReplaceChecks
         Check(Equal(before, initial), "invalid starting files");
         var proof = Proof("before", before);
         CheckVolume();
+        if (mode == "controls")
+        {
+            byte[] direct = "direct save"u8.ToArray();
+            log("CALL move and direct save");
+            File.Move(At(Draft), At(moved));
+            Guard(evidence);
+            File.WriteAllBytes(At(Target), direct);
+            Guard(evidence);
+            var saved = Capture("after", root, "visible");
+            Check(Equal(saved, new() { [Target] = Digest(direct), [moved] = Digest(replacement) }),
+                "move or save mismatch");
+            Proof("after", saved);
+            if (p != null)
+                Check(Directory.EnumerateFiles(Path.Combine(evidence, "after", "history"), "*",
+                    SearchOption.AllDirectories).Any(path => File.ReadAllBytes(path).SequenceEqual(original)), "missing history");
+            log("verified move and direct save");
+            return;
+        }
         int code = 0;
-        using (var held = locked ? File.OpenRead(At(Target)) : null)
+        bool source = mode.EndsWith("source-locked", StringComparison.Ordinal);
+        using (var held = locked ? File.OpenRead(At(source ? Draft : Target)) : null)
         {
             Guard(evidence);
-            log($"CALL File.Replace backup={backup} ignoreMetadataErrors={ignore} lockedTarget={locked}");
+            log($"CALL File.Replace backup={backup} ignoreMetadataErrors={ignore} lockedTarget={locked && !source} lockedSource={source}");
             try { File.Replace(At(Draft), At(Target), backup ? At(Backup) : null, ignore); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
