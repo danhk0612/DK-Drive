@@ -944,7 +944,9 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
             // It must not be used to test successful replacement.
             var attrs = client.Get("/문서.js").Attributes;
             Assert.True(attrs.UserId < 0 || attrs.GroupId < 0);
-            Assert.Throws<IOException>(() => new SftpPublishTrial(client, "/", "문서.js", false));
+            Assert.Throws<RecoveryChanged>(() => new SftpPublishTrial(client, "/", "문서.js", false));
+            Assert.Throws<RecoveryChanged>(() =>
+                SftpPublishTrial.CaptureBase(client, "/", "문서.js", SHA256.HashData("initial"u8)));
             var journal = At($"edited.{Guid.NewGuid():N}.json");
             File.WriteAllText(journal, "{");
             Assert.Equal(SftpPublishTrial.Review.Unverified,

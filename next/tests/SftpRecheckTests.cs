@@ -335,4 +335,101 @@ public class SftpRecheckTests
         Assert.Equal(Review.Unverified, trial.Check(true));
         Assert.Equal(0, trial.Moves);
     }
+
+    [Fact]
+    public void EditDuringFinalBackupReadDoesNotConfirm()
+    {
+        foreach (var (published, restore, at) in new[] { (true, false, 3), (false, false, 3), (false, true, 5) })
+        {
+            var trial = new Trial(published);
+            var result = trial.Check(restore, duringBackupRead: read =>
+            {
+                if (read == at) trial.Edit.Bytes = "outside";
+            });
+            Assert.Equal(published ? Review.TargetChanged : Review.Unverified, result);
+            Assert.Equal(0, trial.Moves);
+        }
+    }
+
+    [Fact]
+    public void ChangedUploadDuringFinalBackupReadDoesNotPublish()
+    {
+        var files = new Dictionary<string, string> { ["target"] = "initial", ["upload"] = "edited" };
+        int reads = 0;
+        bool published = SftpPublishTrial.TryPublishNames("target", "upload", "backup", true, files.ContainsKey,
+            path =>
+            {
+                if (path == "backup" && ++reads == 2) files["upload"] = "outside";
+                return files[path] == "initial";
+            }, () => files.GetValueOrDefault("upload") == "edited", (from, to) =>
+            {
+                files.Add(to, files[from]);
+                files.Remove(from);
+            }, null, null);
+        Assert.False(published);
+        Assert.Equal("outside", files["upload"]);
+        Assert.Equal("initial", files["backup"]);
+        Assert.False(files.ContainsKey("target"));
+    }
+
+    [Fact]
+    public void LosingWriterDoesNotRetryMissingSource()
+    {
+        var files = new HashSet<string> { "target", "upload" };
+        int moves = 0;
+        Assert.False(SftpPublishTrial.TryPublishNames("target", "upload", "backup", true,
+            files.Contains, files.Contains, () => files.Contains("upload"), (from, to) =>
+            {
+                moves++;
+                Assert.Equal("target", from);
+                Assert.True(files.Remove(from));
+                throw new Renci.SshNet.Common.SftpPathNotFoundException("another writer moved the source");
+            }, null, null));
+        Assert.Equal(1, moves);
+        Assert.Equal("upload", Assert.Single(files));
+    }
+
+    [Fact]
+    public void AliasBlocksRecoveryAndPublication()
+    {
+        foreach (bool published in new[] { false, true })
+        foreach (string alias in new[] { "backup", "upload", "target" })
+        {
+            var trial = new Trial(published);
+            var result = SftpPublishTrial.RecheckExisting("target", "upload", "backup", true,
+                trial.Files.ContainsKey, _ => true, _ => true, () => true,
+                (_, _) => throw new InvalidOperationException(), (name, present) => name != alias);
+            Assert.Equal(Review.Unverified, result);
+            Assert.Same(trial.Writer, trial.Files["backup"]);
+        }
+    }
+
+    [Fact]
+    public void LateCopyRequiresTwoMatchingReadsAndFreshDestination()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var destination = Path.Combine(root.FullName, "late.txt");
+            var original = System.Security.Cryptography.SHA256.HashData("original"u8);
+            var expected = System.Security.Cryptography.SHA256.HashData("outside"u8);
+            bool Save(string text, Func<byte[], bool> verify, CancellationToken token = default)
+            {
+                using var source = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(text));
+                return SftpPublishTrial.SaveCandidate(source, original, destination, verify, token);
+            }
+            Assert.False(Save("original", _ => throw new InvalidOperationException()));
+            Assert.False(Save("mixed", hash => hash.SequenceEqual(expected)));
+            using var cancel = new CancellationTokenSource();
+            Assert.ThrowsAny<OperationCanceledException>(() =>
+                Save("outside", _ => { cancel.Cancel(); return true; }, cancel.Token));
+            Assert.Throws<IOException>(() => Save("outside", _ => throw new IOException()));
+            Assert.Empty(root.GetFileSystemInfos());
+            Assert.True(Save("outside", hash => hash.SequenceEqual(expected)));
+            Assert.ThrowsAny<IOException>(() => Save("newer", _ => true));
+            Assert.Single(root.GetFiles());
+            Assert.Equal("outside", File.ReadAllText(destination));
+        }
+        finally { root.Delete(true); }
+    }
 }
