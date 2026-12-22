@@ -328,7 +328,8 @@ sealed partial class MainWindow
                 }
                 var editStatus = mount.EditStatus;
                 if (notices.GetValueOrDefault(id) is string current && current != editStatus &&
-                    (current.StartsWith("PC 편집") || current is PcDrive.CacheWarning or PcDrive.DiskWarning ||
+                    (current.StartsWith("PC 편집") || current.StartsWith("탐색기") ||
+                        current is PcDrive.CacheWarning or PcDrive.DiskWarning ||
                         (current is PcDrive.CloseWriter or PcDrive.PendingOperation &&
                         !mount.WaitingForClose && online.Contains(id) && mount.TrustFailure == null)))
                 {
@@ -570,7 +571,7 @@ sealed partial class MainWindow
         return dialog.ShowDialog(owner) == DialogResult.OK ? input.Text : null;
     }
 
-    async void Toggle(Profile p, string? supplied = null, bool automatic = false)
+    async void Toggle(Profile p, string? supplied = null, bool automatic = false, bool explorerWrites = false)
     {
         if (preview) { status.Text = "미리보기 · 연결하지 않음"; return; }
 #if WINFSP_DEV
@@ -616,12 +617,21 @@ sealed partial class MainWindow
                 bool wasEditing = active.Editing;
 #endif
                 await active.Stop();
+#if WINFSP_DEV
+                bool checkActions = wasEditing && active.EditStatus.StartsWith("탐색기 반영 확인 필요");
+#endif
                 ReleaseMount(p, active, requested: true);
 #if WINFSP_DEV
-                if (wasEditing && await Task.Run(() => PendingCache.HasPending((MountPlan.Default with { Root = store.Root }).WriteRoot(p))))
+                if (wasEditing)
                 {
-                    review.Add(p.Id);
-                    Notice(p, "복구 확인 필요 · PC 저장본 유지");
+                    var stoppedPlan = MountPlan.Default with { Root = store.Root };
+                    if (await Task.Run(() => PendingCache.HasPending(stoppedPlan.WriteRoot(p)) ||
+                        (checkActions && new NewFileRequest(stoppedPlan, p).HasPending())))
+                    {
+                        review.Add(p.Id);
+                        Notice(p, checkActions ? "복구 확인 필요 · 설정 우클릭으로 파일 작업 기록도 확인하세요." : "복구 확인 필요 · PC 저장본 유지");
+                    }
+                    else if (checkActions) Notice(p, "탐색기 반영 미확인 · 설정 우클릭으로 파일 작업 기록을 확인하세요.");
                 }
 #endif
                 return;
@@ -651,6 +661,10 @@ sealed partial class MainWindow
                 review.Add(p.Id);
                 recoveryHold = true;
                 Notice(p, "복구 확인 필요 · 전송 보류");
+#if WINFSP_DEV
+                // A recovery decision must never carry consent into a resumed session.
+                if (explorerWrites) return;
+#endif
                 var policy = store.PendingAction(pending != null && Visible && WindowState != FormWindowState.Minimized,
                     requestedReview);
                 if (pending == null || policy == RecoveryPolicy.Hold) return;
@@ -753,7 +767,8 @@ sealed partial class MainWindow
 #if WINFSP_DEV
             try
             {
-                if (editPc) await session.StartPc(plan, p, cmd, secret, resume);
+                if (editPc) await session.StartPc(plan, p, cmd, secret, resume,
+                    explorerWrites: explorerWrites && !p.ReadOnly && !automatic && !recoveryHold && resume == null);
                 else await session.Start(cmd, p.Drive);
             }
 #else
@@ -995,7 +1010,7 @@ sealed partial class MainWindow
         var note = Caption(preview ? "미리보기에서는 설정을 저장하지 않습니다." : "자동 연결 시에는 전송을 보류하고 서버 파일을 유지합니다.\n읽기 전용 시험판 · 창을 닫으면 트레이에 남습니다.");
         note.SetBounds(18, 132, 488, 52);
 #if WINFSP_DEV
-        if (!preview) note.Text = "개발판 SFTP 편집본은 PC에만 저장됩니다. 연결 해제 후 복구 확인에서 별도 사본을 저장하세요.";
+        if (!preview) note.Text = "SFTP 편집본은 기본적으로 PC에 저장합니다.\n설정 우클릭에서 이번 연결만 탐색기 서버 반영을 선택할 수 있습니다.";
 #endif
         var recover = Btn("PC 저장본 복구");
         recover.SetBounds(18, 197, 258, 34);

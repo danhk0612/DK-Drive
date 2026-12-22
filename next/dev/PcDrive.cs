@@ -27,8 +27,9 @@ sealed partial class Mount
     internal string EditStatus => pc?.Status ?? "준비";
 
     internal async Task StartPc(MountPlan plan, Profile profile, ProcessStartInfo command, string secret,
-        List<RecoveryItem>? resume = null)
+        List<RecoveryItem>? resume = null, bool explorerWrites = false)
     {
+        if (explorerWrites && (profile.ReadOnly || resume != null)) throw new RecoveryChanged();
         if (profile.Protocol != "SFTP" || command.ArgumentList.Count < 3 ||
             command.ArgumentList[0] != "mount" || command.ArgumentList[2] != profile.Drive ||
             command.Environment[$"RCLONE_CONFIG_DK{profile.Id:N}_KNOWN_HOSTS_FILE".ToUpperInvariant()] != plan.KnownHosts ||
@@ -49,6 +50,7 @@ sealed partial class Mount
         pc = new PcDrive(plan, profile, command, ReportNetworkFailure)
         {
             ResumeItems = resume,
+            Writes = explorerWrites && pin != null ? new ExplorerWrites(plan, profile, secret, pin) : null,
             CaptureBase = pin == null ? null : (name, digest, token) =>
                 SftpEditBase.TryCapture(plan, profile, secret, pin, name, digest, token)
         };
@@ -56,9 +58,8 @@ sealed partial class Mount
     }
 }
 
-// Local-only editing. The pinned SFTP process is an authenticated read-only
-// bridge. No Windows mutation callback is wired to a remote writer.
-sealed class PcDrive : IDisposable
+// The rclone bridge stays read-only even during an explicit SFTP write session.
+sealed partial class PcDrive : IDisposable
 {
     readonly Profile profile;
     readonly MountPlan plan;
@@ -70,14 +71,14 @@ sealed class PcDrive : IDisposable
     public bool Attached => host != null;
     public bool HasLocalChanges => volume is { Edited: true } or { Failed: true };
     public bool TryReserveReconnect() => Attached && volume!.TryReserveReconnect();
-    public string Status => volume?.Failed == true ? "PC 저장 상태 확인 필요 · 서버 미전송"
+    public string Status => volume?.ExplorerStatus ?? (volume?.Failed == true ? "PC 저장 상태 확인 필요 · 서버 미전송"
         : volume?.LastSpaceIssue switch
         {
             TrialDrive.SpaceIssue.Cache => CacheWarning,
             TrialDrive.SpaceIssue.Disk => DiskWarning,
             _ => (volume?.Edited == true ? "PC 편집본 있음 · 서버 미전송" : IdleStatus) +
                 (notifications?.Warning ?? "")
-        };
+        });
     internal const string CacheWarning = "캐시 한도 초과 · 별도 저장 후 캐시를 늘리세요.";
     internal const string DiskWarning = "PC 공간 부족 · 공간 확보 후 다시 시도하세요.";
     internal const string IdleStatus = "PC 편집 모드 · 서버 미전송";
@@ -97,6 +98,7 @@ sealed class PcDrive : IDisposable
     }
 
     internal List<RecoveryItem>? ResumeItems { get; init; }
+    internal ExplorerWrites? Writes { get; init; }
     internal Func<string, string, CancellationToken, SftpEditBase?>? CaptureBase { get; init; }
 
     internal static bool CanResume(MountPlan plan, Profile p, List<RecoveryItem> items)
@@ -191,6 +193,8 @@ sealed class PcDrive : IDisposable
             ReportRename = (from, to) => notifications?.Renamed(from, to),
             ReadToken = CurrentReadToken,
             CaptureBase = CaptureBase,
+            Publish = Writes == null ? null : Writes.Publish,
+            PrepareMove = Writes == null ? null : Writes.Prepare,
             FetchInSession = (name, size, token) => Read(token,
                 cancel => reader.FetchSmall(name, size, remote, control, controlToken, cancel))
         };
@@ -507,7 +511,7 @@ sealed class PcDrive : IDisposable
         reader?.Dispose();
     }
 
-    internal sealed class EditVolume(string stage, string history, Receipts receipts, Func<string, Entry[]> list,
+    internal sealed partial class EditVolume(string stage, string history, Receipts receipts, Func<string, Entry[]> list,
         Func<string, long, CancellationToken, Downloaded> fetch, Profile p) : TrialDrive(stage, "", history, receipts, list,
             (name, size) => fetch(name, size, CancellationToken.None),
             _ => throw new IOException("PC 편집 연결에서 서버 폴더 생성은 지원하지 않습니다."),
@@ -852,7 +856,12 @@ sealed class PcDrive : IDisposable
         }
         public override int Overwrite(object n, object d, uint a, bool replace, ulong size, out Info info)
         {
-            lock (gate) return base.Overwrite(n, d, a, replace, size, out info);
+            lock (gate)
+            {
+                int status = STATUS_IO_DEVICE_ERROR;
+                try { return status = base.Overwrite(n, d, a, replace, size, out info); }
+                finally { if (status != 0) FailedWrite(n, d); }
+            }
         }
         public override int Read(object n, object d, IntPtr buf, ulong offset, uint len, out uint bytes)
         {
@@ -860,15 +869,30 @@ sealed class PcDrive : IDisposable
         }
         public override int Write(object n, object d, IntPtr buf, ulong offset, uint len, bool append, bool constrained, out uint bytes, out Info info)
         {
-            lock (gate) return base.Write(n, d, buf, offset, len, append, constrained, out bytes, out info);
+            lock (gate)
+            {
+                int status = STATUS_IO_DEVICE_ERROR;
+                try { return status = base.Write(n, d, buf, offset, len, append, constrained, out bytes, out info); }
+                finally { if (status != 0) FailedWrite(n, d); }
+            }
         }
         public override int SetFileSize(object n, object d, ulong size, bool allocation, out Info info)
         {
-            lock (gate) return base.SetFileSize(n, d, size, allocation, out info);
+            lock (gate)
+            {
+                int status = STATUS_IO_DEVICE_ERROR;
+                try { return status = base.SetFileSize(n, d, size, allocation, out info); }
+                finally { if (status != 0) FailedWrite(n, d); }
+            }
         }
         public override int Flush(object n, object d, out Info info)
         {
-            lock (gate) return base.Flush(n, d, out info);
+            lock (gate)
+            {
+                int status = STATUS_IO_DEVICE_ERROR;
+                try { return status = base.Flush(n, d, out info); }
+                finally { if (status != 0) FailedWrite(n, d); }
+            }
         }
         readonly HashSet<FileStream> active = [];
         readonly Dictionary<string, int> directories = new(StringComparer.OrdinalIgnoreCase);
@@ -962,7 +986,7 @@ sealed class PcDrive : IDisposable
             try
             {
                 if (active.Count != 0) throw new IOException(CloseWriter);
-                if (opening != 0) throw new IOException(PendingOperation);
+                if (opening != 0 || busyPaths.Count != 0) throw new IOException(PendingOperation);
                 quitPending = true;
             }
             finally { Monitor.Exit(gate); }
@@ -975,7 +999,7 @@ sealed class PcDrive : IDisposable
             get
             {
                 if (!Monitor.TryEnter(gate)) return true;
-                try { return active.Count != 0; }
+                try { return active.Count != 0 || busyPaths.Count != 0; }
                 finally { Monitor.Exit(gate); }
             }
         }
@@ -988,7 +1012,7 @@ sealed class PcDrive : IDisposable
             if (!Monitor.TryEnter(gate)) return false;
             try
             {
-                if (stopping || opening != 0 || Edited || Failed || openFiles != 0 || active.Count != 0) return false;
+                if (stopping || opening != 0 || Edited || Failed || openFiles != 0 || active.Count != 0 || busyPaths.Count != 0) return false;
                 stopping = true;
                 return true;
             }
@@ -999,7 +1023,7 @@ sealed class PcDrive : IDisposable
         {
             lock (gate)
             {
-                if (active.Count != 0) return false;
+                if (active.Count != 0 || busyPaths.Count != 0) return false;
                 stopping = true;
                 return true;
             }
@@ -1040,13 +1064,15 @@ sealed class PcDrive : IDisposable
                 // Two write opens of the same file must share one verified preview.
                 // Serialize preparation only, never the lifetime of a writer.
                 bool writer = (access & 6) != 0;
+                if (BusyPath(raw) || (writer && Publish != null && SftpCreate.Reserved(raw)))
+                { n = d = normal = null; info = default; return STATUS_SHARING_VIOLATION; }
                 if (writer && preparing.Contains(raw))
                 {
                     opening++;
                     try { while (!stopping && preparing.Contains(raw)) Monitor.Wait(gate); }
                     finally { opening--; }
                 }
-                if (stopping || (quitPending && writer))
+                if (stopping || (quitPending && writer) || BusyPath(raw))
                 { n = d = normal = null; info = default; return STATUS_DEVICE_NOT_READY; }
                 int status;
                 if (writer) preparing.Add(raw);
@@ -1069,6 +1095,8 @@ sealed class PcDrive : IDisposable
                 }
                 if (status == 0 && d is FileStream or byte[] or AttributesOnly) openFiles++;
                 if (status == 0 && d is FileStream { CanWrite: true } stream) active.Add(stream);
+                if (Publish != null && status == 0 && d is FileStream { CanWrite: true } writerFile)
+                    writers.Add(writerFile, n);
                 DrainReads();
                 return status;
             }
@@ -1078,7 +1106,8 @@ sealed class PcDrive : IDisposable
         {
             lock (gate)
             {
-                if (stopping || quitPending || (opts & (FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE)) != 0 ||
+                if (stopping || quitPending || BusyPath(raw) || (Publish != null && SftpCreate.Reserved(raw)) ||
+                    (opts & (FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE)) != 0 ||
                     (access & 6) == 0)
                 { n = d = normal = null; info = default; return STATUS_ACCESS_DENIED; }
                 try { return base.Create(raw, opts, access, attrs, security, alloc, out n, out d, out info, out normal); }
@@ -1091,6 +1120,7 @@ sealed class PcDrive : IDisposable
             {
                 try { base.Cleanup(n, d, raw, flags); }
                 finally { if (d is FileStream file) active.Remove(file); }
+                if (PrepareMove != null && (flags & CleanupDelete) != 0) CommitDelete(n);
             }
         }
         public override void Close(object n, object d)
@@ -1101,6 +1131,7 @@ sealed class PcDrive : IDisposable
                 if (d is FileStream or byte[] or AttributesOnly) openFiles--;
                 if (d is FileStream file) active.Remove(file);
                 base.Close(n, d);
+                if (Publish != null && d is FileStream) Closed(n, d);
             }
         }
         public override int Rename(object n, object d, string from, string to, bool replace)
@@ -1111,7 +1142,8 @@ sealed class PcDrive : IDisposable
                 // Open releases gate while fetching the writer's initial bytes.
                 // Do not replace its path before it joins the node's Writers.
                 if (preparing.Contains(from) || preparing.Contains(to)) return STATUS_SHARING_VIOLATION;
-                int status = base.Rename(n, d, from, to, replace);
+                int status = PrepareMove == null ? base.Rename(n, d, from, to, replace)
+                    : MoveServer(n, from, to, replace);
                 if (status == 0)
                 {
                     // Windows already saw the move. A server entry uncovered

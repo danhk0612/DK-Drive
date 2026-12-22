@@ -7,7 +7,7 @@ using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using DKDrive;
 
-// The host dispatches synchronously. The development host disables remote mutations.
+// Server publication is an opt-in responsibility of the development host.
 class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     Func<string, Entry[]> list, Func<string, long, Downloaded> fetch, Action<string> mkdir, Action invalidate,
     long lifetimeMs, long historyLimit, bool readOnly = false) : FileSystemBase
@@ -22,6 +22,9 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         public bool Directory = directory;
         public ulong LastWrite;
         public SaveState Save;
+#if WINFSP_DEV
+        public bool WriteFailed;
+#endif
         public bool Dirty => Save == SaveState.Dirty;
         public long FlushedLength;
         public void Changed(FileStream writer)
@@ -46,7 +49,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     // Share the listing's keys with change detection until the first local
     // edit. Never mutate the previous server snapshot to update membership.
     readonly Dictionary<string, ICollection<string>> childrenByFolder = new(StringComparer.OrdinalIgnoreCase);
-    HashSet<string> EditableChildren(string dir)
+    protected HashSet<string> EditableChildren(string dir)
     {
         childrenByFolder.TryGetValue(dir, out var names);
         if (names is HashSet<string> editable) return editable;
@@ -599,6 +602,45 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     public volatile bool Failed;
     protected virtual void Staged() { }
 #if WINFSP_DEV
+    protected virtual void Saved(object node, string name, byte[] digest, bool eligible) { }
+
+    protected static void MarkFailedWrite(object handle)
+    {
+        if (handle is Node node) node.WriteFailed = true;
+    }
+
+    protected string ServerSource(object handle, string raw, out string digest)
+    {
+        digest = null;
+        if (Offline || handle is not Node { Linked: true, Directory: false, Writers.Count: 0 } node ||
+            local.Contains(node.Name) || !StringComparer.OrdinalIgnoreCase.Equals(raw, @"\" + node.Name))
+            return null;
+        digest = OriginParent(node.Name)?.Files.GetValueOrDefault(node.Name);
+        return digest == null ? null : node.Name;
+    }
+
+    protected bool Occupied(string name) => entries.ContainsKey(name) || local.Contains(name);
+
+    protected void Published(string name)
+    {
+        bool staged = local.Remove(name);
+        localOnly.Remove(name);
+        RemoveOrigin(name);
+        ForgetEntry(name);
+        EditableChildren(Parent(name)).Remove(name);
+        listings.Remove(Parent(name));
+        RequestRefresh();
+        if (!staged) return;
+        // This mount starts with an empty stage. An empty scaffolding directory
+        // left behind after archiving a nested edit would count as a pending mkdir.
+        for (string dir = Parent(name); dir.Length != 0; dir = Parent(dir))
+        {
+            string path = Receipts.Child(stage, dir);
+            if (Directory.EnumerateFileSystemEntries(path).Any()) break;
+            Directory.Delete(path, recursive: false);
+        }
+    }
+
     internal void RestoreLocal(IEnumerable<RecoveryItem> items)
     {
         foreach (var item in items)
@@ -1596,17 +1638,32 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                 if (!left.AsSpan(0, count).SequenceEqual(right.AsSpan(0, count))) return false;
             }
             if (cached.Position != cached.Length) return false;
-            // FILE_RENAME_INFO: zero flags (no overwrite), null root handle,
-            // byte count and the absolute UTF-16 name. Rename the handle we compared.
-            const int FileRenameInfo = 3;
-            int lengthOffset = 2 * IntPtr.Size;
-            int nameOffset = lengthOffset + sizeof(uint);
-            byte[] info = new byte[nameOffset + (path.Length + 1) * sizeof(char)];
-            int bytes = System.Text.Encoding.Unicode.GetBytes(path, info.AsSpan(nameOffset));
-            BitConverter.TryWriteBytes(info.AsSpan(lengthOffset), bytes);
-            return SetFileInformationByHandle(cached.SafeFileHandle, FileRenameInfo, info, (uint)info.Length);
+            return RenameCompared(cached, path);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
+#if WINFSP_DEV
+    internal static bool ArchiveVerified(FileStream held, string source, byte[] digest, string archive, CancellationToken token)
+    {
+        using var current = new FileInfo(source).Create(FileMode.Open, FileSystemRights.Read | FileSystemRights.Delete,
+            FileShare.Read, 65536, FileOptions.SequentialScan, null);
+        if (Identity(held.SafeFileHandle) is not { } id || Identity(current.SafeFileHandle) != id ||
+            !RecoveryItem.ReviewHash(current, token).SequenceEqual(digest)) return false;
+        token.ThrowIfCancellationRequested();
+        return RenameCompared(current, archive);
+    }
+#endif
+    static bool RenameCompared(FileStream cached, string path)
+    {
+        // FILE_RENAME_INFO: zero flags (no overwrite), null root handle,
+        // byte count and the absolute UTF-16 name. Rename the handle we compared.
+        const int FileRenameInfo = 3;
+        int lengthOffset = 2 * IntPtr.Size;
+        int nameOffset = lengthOffset + sizeof(uint);
+        byte[] info = new byte[nameOffset + (path.Length + 1) * sizeof(char)];
+        int bytes = System.Text.Encoding.Unicode.GetBytes(path, info.AsSpan(nameOffset));
+        BitConverter.TryWriteBytes(info.AsSpan(lengthOffset), bytes);
+        return SetFileInformationByHandle(cached.SafeFileHandle, FileRenameInfo, info, (uint)info.Length);
     }
     public override int Overwrite(object n, object d, uint a, bool replace, ulong size, out Info info)
     {
@@ -1755,9 +1812,12 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     {
         // A failed commit must not be retried by a no-op open or a rename.
         node.Save = SaveState.Unconfirmed;
-        receipts.Seal(node.Name, file, OriginParent(node.Name)?.Files.GetValueOrDefault(node.Name), node.EditBase);
+        var digest = receipts.Seal(node.Name, file, OriginParent(node.Name)?.Files.GetValueOrDefault(node.Name), node.EditBase);
         if (node.Writers.ContainsKey(file)) node.Writers[file] = false;
         node.Save = SaveState.Clean;
+#if WINFSP_DEV
+        Saved(node, node.Name, digest, localOnly.Contains(node.Name) || node.EditBase != null);
+#endif
     }
     public override int CanDelete(object n, object d, string name) => STATUS_ACCESS_DENIED;
     void ReleasePreview(Node node)
@@ -1775,6 +1835,13 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         var node = (Node)n;
         if (d is not FileStream f || !node.Writers.Remove(f)) return;
         ReleasePreview(node);
+#if WINFSP_DEV
+        if (node.WriteFailed && node.Linked && node.Dirty)
+        {
+            node.Save = SaveState.Unconfirmed;
+            return;
+        }
+#endif
         if (node.Writers.Count == 0 && node.Linked && node.Dirty) Seal(node, f);
     }
     public override void Close(object n, object d)

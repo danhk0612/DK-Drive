@@ -56,7 +56,7 @@ sealed partial class MainWindow : Window
         if (preview) online.UnionWith(profiles.Where(p => p.Drive is "Z:" or "Y:" or "W:").Select(p => p.Id));
         Text = "DK-Drive";
 #if WINFSP_DEV
-        Text = "DK-Drive · 개발판 · SFTP 편집은 PC에만 저장";
+        Text = "DK-Drive · 개발판 · SFTP 기본 저장 위치는 PC";
 #endif
         ClientSize = new(805, 433);
         MinimumSize = new(640, 300);
@@ -273,8 +273,12 @@ sealed partial class MainWindow : Window
             {
                 var menu = new ContextMenuStrip();
                 if (!p.ReadOnly && !KeyPending(p))
+                {
+                    menu.Items.Add("탐색기 서버 반영으로 연결…", null, (_, _) =>
+                        BeginInvoke(() => ConnectExplorer(p)));
                     menu.Items.Add("서버에 새 폴더 만들기", null, (_, _) =>
                         BeginInvoke(() => ManageServer(p, folder: true)));
+                }
                 menu.Items.Add(p.ReadOnly || KeyPending(p) ? "파일 작업 기록 및 사본 저장…" : "파일 이름 변경·이동·삭제 및 복원…", null, (_, _) =>
                     BeginInvoke(() => ManageServer(p, folder: false)));
                 menu.Opening += (_, e) => e.Cancel = busy.Contains(p.Id) || !CanManageServer(p);
@@ -343,6 +347,23 @@ sealed partial class MainWindow : Window
         !preview && !quitting && !IsDisposed && p.Protocol == "SFTP" &&
         profiles.Contains(p) && !online.Contains(p.Id) && !mounts.ContainsKey(p.Id) &&
         !retryAt.ContainsKey(p.Id);
+
+    void ConnectExplorer(Profile p)
+    {
+        bool Available() => Enabled && Visible && !busy.Contains(p.Id) && !p.ReadOnly &&
+            CanManageServer(p) && !KeyPending(p);
+        if (!Available()) return;
+        string message = $"{p.Drive}  {p.Host}  {p.Folder}\n\n" +
+            "이번 연결에서 이 드라이브를 사용하는 모든 프로그램의 파일 작업을 서버에 반영할까요?\n\n" +
+            "파일을 닫으면 백그라운드에서 새 파일을 전송하거나 조건이 맞는 기존 파일을 교체합니다. " +
+            "서버 파일의 이름 변경과 이동도 반영하며, 삭제한 파일은 같은 폴더에 다른 이름으로 보관합니다.\n\n" +
+            "다른 사람이 동시에 수정하지 않는 폴더에서 사용하세요. PC 저장 후에도 전송 상태를 확인하세요. " +
+            "충돌이나 실패가 있으면 연결을 해제하고 복구 확인 또는 파일 작업 기록을 확인하세요.\n\n" +
+            "다시 연결할 때는 이 옵션이 해제됩니다.";
+        if (MessageBox.Show(this, message, "DK-Drive · 탐색기 서버 반영", MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes && Available())
+            Toggle(p, explorerWrites: true);
+    }
 
     void ManageServer(Profile p, bool folder)
     {

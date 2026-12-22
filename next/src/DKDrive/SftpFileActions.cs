@@ -61,7 +61,8 @@ internal sealed class SftpFileActions(MountPlan plan, Profile profile)
         return Convert.ToHexString(RecoveryItem.ReviewHash(input, token));
     }
 
-    internal Item Preview(string secret, string source, string? destination, CancellationToken token)
+    internal Item Preview(string secret, string source, string? destination, CancellationToken token,
+        ServerIdentity? mountPin = null, string? openedDigest = null)
     {
         Interlocked.Exchange(ref pending, null);
         token.ThrowIfCancellationRequested();
@@ -70,6 +71,7 @@ internal sealed class SftpFileActions(MountPlan plan, Profile profile)
         string target = destination == null ? Retained(source, id) : Relative(destination);
         Guard(source, target, token);
         var pin = endpoint.Pin();
+        if (mountPin != null && pin != mountPin) throw new MountPlan.ReadHostKeyFailure(true);
         var ticket = NewFileObservation.Connected(profile, secret, plan, pin, reader =>
         {
             var from = endpoint.Target(source, reader.WorkingDirectory);
@@ -81,7 +83,8 @@ internal sealed class SftpFileActions(MountPlan plan, Profile profile)
                 throw new SftpCreate.Rejected("대상 이름이 이미 있거나 폴더를 확인할 수 없습니다.");
             var original = new SftpEditBase(SftpEditBase.HashPath(from), Hash(reader, from, token),
                 pin.Fingerprint, access);
-            if (!SftpEditBase.Matches(reader, from, original.Digest, access, token) || endpoint.Pin() != pin)
+            if ((mountPin != null && original.Digest != openedDigest) ||
+                !SftpEditBase.Matches(reader, from, original.Digest, access, token) || endpoint.Pin() != pin)
                 throw new SftpCreate.Rejected("확인 중 원본이 변경됐습니다. 다시 확인하세요.");
             return new Ticket(id, source, target, destination == null, DateTime.UtcNow, original,
                 SftpEditBase.HashPath(to));

@@ -4,8 +4,8 @@ using System.Security.Cryptography;
 
 namespace DKDrive;
 
-// Called only on explicit confirmation in the development recovery dialog.
-// Neither a mount nor recovery of an existing request may start publication.
+// An explicit submission or a freshly closed edit from an opted-in mount.
+// Recovery never resubmits a request.
 internal static class SftpSend
 {
     internal static bool Submit(MountPlan plan, Profile profile, string secret, RecoveryItem item,
@@ -14,14 +14,19 @@ internal static class SftpSend
     internal static bool Replace(MountPlan plan, Profile profile, string secret, RecoveryItem item,
         CancellationToken token) => Send(plan, profile, secret, item, item.Name, token, true);
 
+    internal static bool SendClosed(MountPlan plan, Profile profile, string secret, RecoveryItem item,
+        ServerIdentity mountPin, CancellationToken token) =>
+        Send(plan, profile, secret, item, item.Name, token, item.Receipt!.Baseline != null, mountPin);
+
     static bool Send(MountPlan plan, Profile profile, string secret, RecoveryItem item,
-        string destination, CancellationToken token, bool replace)
+        string destination, CancellationToken token, bool replace, ServerIdentity? mountPin = null)
     {
         if (SftpCreate.Reserved(item.Name) || SftpCreate.Reserved(destination))
             throw new SftpCreate.Rejected("DK-Drive 내부 파일은 전송하거나 교체할 수 없습니다.");
         var store = new NewFileRequest(plan, profile);
         using var local = store.HoldCurrent(item, destination, token, replace);
         var pin = store.Pin();
+        if (mountPin != null && mountPin != pin) throw new MountPlan.ReadHostKeyFailure(true);
         var original = replace ? item.Receipt!.EditBase : null;
         if (replace && original?.Fingerprint != pin.Fingerprint)
             throw new SftpCreate.Rejected("편집을 시작한 서버와 지문이 달라 교체하지 않습니다.");
@@ -101,7 +106,14 @@ internal static class SftpSend
                 OriginalIntact, UploadIntact, Rename, null, null, Available)) return false;
             var selected = new NewFileRequest.Result(destination, entry.Id, SftpCreate.Confirmation.Unverified)
                 { Replacement = replace };
-            return store.Query(selected, secret, token).Status == SftpCreate.Confirmation.Confirmed;
+            var result = store.Query(selected, secret, token);
+            if (result.Status != SftpCreate.Confirmation.Confirmed) return false;
+            if (mountPin == null) return true;
+            // Finish rechecks this exact request over a separate connection. Release
+            // the two handles it must archive, keeping the local edit locked.
+            prepared.Dispose();
+            request.Dispose();
+            return store.Finish(result, secret, token);
         }, token);
     }
 

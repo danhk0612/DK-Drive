@@ -650,6 +650,11 @@ if (args is ["--verify-edit-base"])
     EditBaseChecks.Run();
     return;
 }
+if (args is ["--verify-explorer-writes"])
+{
+    ExplorerWriteChecks.Run();
+    return;
+}
 if (args is ["--many-folders"])
 {
     FolderChecks.Run();

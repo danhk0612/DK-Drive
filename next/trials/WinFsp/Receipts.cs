@@ -57,7 +57,7 @@ sealed class Receipts(string state, Guid profile)
 
     public Action<string> BeforeCommit;
 
-    public void Seal(string relative, FileStream file, string baseline, SftpEditBase evidence = null)
+    public byte[] Seal(string relative, FileStream file, string baseline, SftpEditBase evidence = null)
     {
         string path = Child(stage, relative);
         string record = Record(relative);
@@ -77,5 +77,6 @@ sealed class Receipts(string state, Guid profile)
         }
         BeforeCommit?.Invoke(relative);
         File.Move(tmp, record, true);
+        return digest;
     }
 }
