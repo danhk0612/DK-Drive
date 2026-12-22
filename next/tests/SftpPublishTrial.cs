@@ -93,12 +93,6 @@ internal sealed partial class SftpPublishTrial
         return new(server.Host, server.Port, server.Username, path, Convert.ToHexString(digest), mode);
     }
 
-    static void Create(SftpClient client, string path, Stream input)
-    {
-        using var output = client.Open(path, FileMode.CreateNew, FileAccess.Write);
-        input.CopyTo(output);
-    }
-
     public SftpPublishTrial(SftpClient client, string directory, string name, bool newFile, EditBase? editBase = null)
     {
         if (!directory.StartsWith('/') || !SftpCreate.ValidFolder(directory) || !SftpCreate.ValidName(name))
@@ -279,7 +273,7 @@ internal sealed partial class SftpPublishTrial
         }
         return RecheckExisting(entry.Target, upload, backup, restore, client.Exists,
             path => Matches(path, entry.Original), path => Matches(path, entry.Edited),
-            () => CheckRename(client, directory.TrimEnd('/') + "/.dk-" + Guid.NewGuid().ToString("N")),
+            () => SftpSend.CheckRename(client, directory.TrimEnd('/') + "/.dk-" + Guid.NewGuid().ToString("N")),
             (from, to) => client.RenameFile(from, to, false),
             (path, present) => SftpCreate.CheckName(client, path, present));
     }
@@ -328,33 +322,6 @@ internal sealed partial class SftpPublishTrial
         return !exists(backup) && editedIntact(upload) ? Review.Restored : Review.Unverified;
     }
 
-    // Concurrent removal of disposable probes failed on the NAS. Serialize only
-    // this trial process's cleanup, never publication or the target rename.
-    static readonly Lock probeCleanup = new();
-    static bool CheckRename(SftpClient client, string scratch)
-    {
-        string first = scratch + ".a", second = scratch + ".b";
-        if (client.Exists(first) || client.Exists(second)) return false;
-        Create(client, first, new MemoryStream([1]));
-        Create(client, second, new MemoryStream([2]));
-        try { client.RenameFile(first, second, false); return false; }
-        catch (SshException)
-        {
-            lock (probeCleanup)
-            {
-                try
-                {
-                    if (!client.ReadAllBytes(first).SequenceEqual(new byte[] { 1 }) ||
-                        !client.ReadAllBytes(second).SequenceEqual(new byte[] { 2 })) return false;
-                    client.DeleteFile(first);
-                    client.DeleteFile(second);
-                    return true;
-                }
-                catch (SftpException) { return false; } // No replay after an uncertain cleanup.
-            }
-        }
-    }
-
     static bool MatchesVersion(SftpClient client, string path, Access? expected, byte[] hash)
     {
         if (expected == null || !client.Exists(path) || ReadAccess(client, path) != expected) return false;
@@ -380,7 +347,7 @@ internal sealed partial class SftpPublishTrial
         var entry = new Entry(target, id, baseline ?? [], expected, originalAccess);
         using var started = Record(recoveryCopy, entry, intent: true);
         if (started == null) return false;
-        if (client.Exists(Upload) || client.Exists(Backup) || !CheckRename(client, scratch)) return false;
+        if (client.Exists(Upload) || client.Exists(Backup) || !SftpSend.CheckRename(client, scratch)) return false;
         local.Position = 0;
         Access? uploadAccess;
         FileStream? prepared = null;

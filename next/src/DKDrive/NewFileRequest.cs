@@ -3,12 +3,17 @@ using System.Text.Json;
 
 namespace DKDrive;
 
-// Separate from StageReceipt. Only the explicit new-file trial may start a request.
+// Separate from StageReceipt. Only an explicit new-file submission starts a request.
 // Never infer a request from an absent baseline, or enqueue a request during review.
 internal sealed class NewFileRequest(MountPlan plan, Profile profile)
 {
     internal sealed record Permissions(int Owner, int Group, int Mode);
-    internal sealed record Entry(Guid Id, string Name, string Target, string Digest, string Fingerprint);
+    internal sealed record Entry(Guid Id, string Name, string Target, string Digest, string Fingerprint)
+    {
+        // Older requests refer to the live stage. New requests pin an independent copy by ID.
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public string? Source { get; init; }
+    }
     internal sealed record Result(string? Name, Guid? Id, SftpCreate.Confirmation Status);
     sealed record Prepared(Entry Request, Permissions Access);
 
@@ -72,28 +77,88 @@ internal sealed class NewFileRequest(MountPlan plan, Profile profile)
     }
 
     // Re-read the protected receipt even when the caller still has a previously verified row.
-    internal FileStream HoldCurrent(RecoveryItem item)
+    internal FileStream HoldCurrent(RecoveryItem item, string? destination = null, CancellationToken token = default)
     {
+        token.ThrowIfCancellationRequested();
         if (profile.ReadOnly || profile.Id == Guid.Empty || !item.Complete || item.PreviousEdit ||
             item.RemovedProfileId != null || item.EmptyFolder || item.Variant != null ||
-            item.Receipt is not { Baseline: null } || item.InspectedHash is not { Length: 32 } ||
+            item.Receipt == null || item.InspectedHash is not { Length: 32 } ||
             item.PathOnDisk != Path.Combine(state, "stage", item.Name) ||
             item.CacheBase != Path.GetDirectoryName(plan.WriteRoot(profile))) throw new RecoveryChanged();
         _ = SftpCreate.RelativePath(profile, item.Name);
+        destination ??= item.Name;
+        _ = SftpCreate.RelativePath(profile, destination);
+        if (destination.Contains('/') || Path.GetDirectoryName(destination) != Path.GetDirectoryName(item.Name) ||
+            (item.Receipt.Baseline != null && destination.Equals(item.Name, StringComparison.OrdinalIgnoreCase)))
+            throw new SftpCreate.Rejected("같은 폴더에서 원본과 구분되는 새 파일 이름을 선택하세요.");
         RecoveryItem.CheckWorkPath(plan.Root, item.PathOnDisk);
         var held = File.OpenRead(item.PathOnDisk);
         try
         {
             // Only hash the selected edit. Other staged files may be large or locked.
             var root = plan.WriteRoot(profile);
-            var matches = PendingCache.Inspect(root).Where(x =>
-                string.Equals(x.Name, item.Name, StringComparison.OrdinalIgnoreCase) &&
-                x.PathOnDisk.StartsWith(state + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            var staged = PendingCache.Inspect(root, token).Where(x =>
+                x.PathOnDisk.StartsWith(state + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+            var matches = staged.Where(x => string.Equals(x.Name, item.Name, StringComparison.OrdinalIgnoreCase))
                 .Take(2).ToArray();
             if (matches.Length != 1 || matches[0].PathOnDisk != item.PathOnDisk) throw new RecoveryChanged();
-            var current = StageReceipt.Review(matches[0], root, default).Last();
-            if (current is not { Complete: true, Variant: null, Receipt.Baseline: null, InspectedHash: not null } ||
+            if (staged.Any(x => x.PathOnDisk != item.PathOnDisk &&
+                string.Equals(x.Name, destination, StringComparison.OrdinalIgnoreCase)))
+                throw new SftpCreate.Rejected("같은 이름의 다른 PC 저장본이 있습니다. 새 이름을 선택하세요.");
+            var current = StageReceipt.Review(matches[0], root, token).Last();
+            if (current is not { Complete: true, Variant: null, InspectedHash: not null } ||
+                current.Receipt != item.Receipt ||
                 !current.InspectedHash.SequenceEqual(item.InspectedHash)) throw new RecoveryChanged();
+            return held;
+        }
+        catch { held.Dispose(); throw; }
+    }
+
+    string LocalPath(Entry entry)
+    {
+        _ = SftpCreate.RelativePath(profile, entry.Name);
+        if (entry.Source == null) return Path.Combine(state, "stage", entry.Name);
+        _ = SftpCreate.RelativePath(profile, entry.Source);
+        if (entry.Id == Guid.Empty || Path.GetDirectoryName(entry.Source) != Path.GetDirectoryName(entry.Name))
+            throw new RecoveryChanged();
+        return Path.Combine(Folder, "copies", entry.Id.ToString("N"));
+    }
+
+    internal async Task<FileStream> BeginWithSnapshot(Entry entry, FileStream source, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (entry.Source == null || source.Name != Path.Combine(state, "stage", entry.Source))
+            throw new RecoveryChanged();
+        var path = LocalPath(entry);
+        RecoveryItem.CheckWorkPath(plan.Root, path);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        // Serialize the local copy without reserving a persistent request on disk-full or cancellation.
+        var slot = Slot(entry.Name);
+        var guard = Path.Combine(Folder, "copies", slot + ".lock");
+        RecoveryItem.CheckWorkPath(plan.Root, guard);
+        using var lease = new FileStream(guard, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1,
+            FileOptions.DeleteOnClose);
+        foreach (var suffix in new[] { ".request", ".ready" })
+        {
+            try { using var occupied = Open(slot + suffix); }
+            catch (FileNotFoundException) { continue; }
+            throw new SftpCreate.Rejected("같은 이름의 전송 요청이 있습니다. ‘전송 상태’에서 먼저 확인하세요.");
+        }
+        await RecoveryItem.WriteVerified(source, Convert.FromHexString(entry.Digest), path, plan.Root, token);
+        return Begin(entry);
+    }
+
+    internal FileStream OpenSnapshot(Entry entry, CancellationToken token)
+    {
+        if (entry.Source == null) throw new RecoveryChanged();
+        var path = LocalPath(entry);
+        RecoveryItem.CheckWorkPath(plan.Root, path);
+        var held = File.OpenRead(path);
+        try
+        {
+            if (Convert.ToHexString(RecoveryItem.ReviewHash(held, token)) != entry.Digest)
+                throw new RecoveryChanged();
+            held.Position = 0;
             return held;
         }
         catch { held.Dispose(); throw; }
@@ -113,6 +178,25 @@ internal sealed class NewFileRequest(MountPlan plan, Profile profile)
     internal FileStream Prepare(Entry entry, Permissions access) =>
         Write(Slot(entry.Name) + ".ready", new Prepared(entry, access));
 
+    // Only the live submitter can attest that it has not attempted a remote mutation.
+    // Never infer that fact on restart from the absence of a proof.
+    internal void ArchiveUnsent(Entry entry, FileStream request)
+    {
+        string slot = Slot(entry.Name);
+        string path = Path.Combine(Folder, slot + ".request");
+        if (request.Name != path) throw new RecoveryChanged();
+        request.Position = 0;
+        if (Read<Entry>(request) != entry) throw new RecoveryChanged();
+        try { using var proof = Open(slot + ".ready"); throw new RecoveryChanged(); }
+        catch (FileNotFoundException) { }
+        var archive = Path.Combine(Folder, "unsent", entry.Id.ToString("N") + ".request");
+        RecoveryItem.CheckWorkPath(plan.Root, archive);
+        Directory.CreateDirectory(Path.GetDirectoryName(archive)!);
+        RecoveryItem.CheckWorkPath(plan.Root, archive);
+        request.Dispose();
+        File.Move(path, archive, overwrite: false);
+    }
+
     // The user selects an existing request, never a caller-supplied source path.
     // A missing preparation record does not prevent saving the exact local bytes.
     internal async Task RecoverLocal(Result selected, string destination, CancellationToken cancellation = default)
@@ -123,8 +207,7 @@ internal sealed class NewFileRequest(MountPlan plan, Profile profile)
         var entry = Read<Entry>(held);
         if (entry.Id == Guid.Empty || entry.Id != selected.Id || entry.Name != selected.Name)
             throw new RecoveryChanged();
-        _ = SftpCreate.RelativePath(profile, entry.Name);
-        var path = Path.Combine(state, "stage", entry.Name);
+        var path = LocalPath(entry);
         var item = new RecoveryItem(path, entry.Name, true, "신규 전송 요청의 PC 사본")
         {
             CacheBase = plan.Root, InspectedHash = Convert.FromHexString(entry.Digest)
@@ -231,8 +314,7 @@ internal sealed class NewFileRequest(MountPlan plan, Profile profile)
                 if (selected != null) throw new MountPlan.ReadHostKeyFailure(true);
                 return pending;
             }
-            _ = SftpCreate.RelativePath(profile, entry.Name);
-            var path = Path.Combine(state, "stage", entry.Name);
+            var path = LocalPath(entry);
             RecoveryItem.CheckWorkPath(plan.Root, path);
             using var held = File.OpenRead(path);
             if (Convert.ToHexString(RecoveryItem.ReviewHash(held, token)) != entry.Digest) return pending;

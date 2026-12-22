@@ -200,6 +200,12 @@ sealed class Editor : Window
         summary.ForeColor = Gray(210);
         Line("추천 설정", (usage, 163), (summary, 0));
         var auto = Check("프로그램 시작 시 자동 연결", p.Auto);
+#if WINFSP_DEV
+        var manualSend = Check("새 파일·폴더 생성 허용", p.Protocol == "SFTP" && !invalidPort && !p.ReadOnly);
+        const string sendHint = "연결 해제 후 복구 확인에서 새 파일을 전송하거나 설정 버튼을 우클릭해 서버에 폴더를 만들 수 있습니다. 자동 전송과 덮어쓰기는 하지 않습니다.";
+        Tips.SetToolTip(manualSend, sendHint);
+        manualSend.AccessibleDescription = sendHint;
+#endif
         var read = Caption("");
         void ShowStartupState()
         {
@@ -209,10 +215,10 @@ sealed class Editor : Window
             {
                 bool checkKey = waiting && Key() && password.TextLength == 0;
                 read.Text = checkKey ? "PC 편집 · 키 암호 필요 시 대기" :
-                    waiting ? "PC 편집 · 인증 대기" : "PC 편집 · 서버 미전송";
+                    waiting ? "PC 편집 · 인증 대기" : manualSend.Checked ? "PC 편집 · 수동 전송" : "PC 편집 · 서버 미전송";
                 read.ForeColor = Color.SandyBrown;
                 Tips.SetToolTip(read, (checkKey ? "암호 없는 개인키는 자동 연결합니다.\n" : "") +
-                    "편집본은 PC에만 남습니다. 연결을 끊은 뒤 복구 메뉴에서 별도 저장하세요.");
+                    (manualSend.Checked ? sendHint : "편집본은 PC에만 남습니다. 연결을 끊은 뒤 복구 메뉴에서 별도 저장하세요."));
                 return;
             }
 #endif
@@ -227,6 +233,9 @@ sealed class Editor : Window
             read.Text = waiting ? "읽기 전용 · 시작 시 인증 대기" : "읽기 전용 · 시험판";
             Tips.SetToolTip(read, waiting ? "인증 정보를 저장하지 않으면 시작 후 직접 연결해야 합니다." : null);
         }
+#if WINFSP_DEV
+        manualSend.CheckedChanged += (_, _) => ShowStartupState();
+#endif
         auto.CheckedChanged += (_, _) => ShowStartupState();
         remember.CheckedChanged += (_, _) => ShowStartupState();
         password.TextChanged += (_, _) => ShowStartupState();
@@ -262,7 +271,13 @@ sealed class Editor : Window
             field.TextChanged += (_, _) => password.Clear();
         var hint = Caption("");
         hint.ForeColor = Gray(178);
+#if WINFSP_DEV
+        var hintRow = Line("", (manualSend, 192), (hint, 0));
+        foreach (var field in new Control[] { host, user, port, key, folder })
+            field.TextChanged += (_, _) => manualSend.Checked = false;
+#else
         var hintRow = Line("", (hint, 0));
+#endif
         var expand = Btn("▸ 고급 옵션", null, true);
         expand.Height = 34;
         expand.TextAlign = ContentAlignment.MiddleLeft;
@@ -373,7 +388,7 @@ sealed class Editor : Window
             sizeRow.SetColumnSpan(sizeRow.Controls[2], pc ? 2 : 1);
             modeRow.Controls[2].Text = pc ? "복구 시 서버에서 다시 읽기" : "캐시 모드";
             sizeRow.Controls[2].Text = pc ? "미전송 파일은 PC에 보존" : "보존 시간 (시간)";
-            scope.Text = pc ? "PC 편집본은 서버 미전송" : "서버 전송 안 함";
+            scope.Text = pc ? "자동 전송 안 함" : "서버 전송 안 함";
             mode.AccessibleDescription = pc ? readOnly : null;
             Tips.SetToolTip(mode, mode.AccessibleDescription);
             cache.AccessibleDescription =
@@ -519,6 +534,10 @@ sealed class Editor : Window
             host.Hint = s ? "서버 주소" : "서버 주소 또는 https://호스트/경로";
             folder.Hint = s ? "빈칸은 홈, /로 시작하면 절대 경로" : "/서비스 경로";
             if (!custom) port.Text = s ? "22" : insecure ? "80" : "443";
+#if WINFSP_DEV
+            manualSend.Visible = s;
+            hintRow.ColumnStyles[1].Width = s ? Px(192) : 0;
+#endif
             hintRow.Visible = s || insecure;
             hint.ForeColor = insecure ? Color.SandyBrown : Gray(180);
             hint.Text = insecure ? "HTTP는 계정과 비밀번호를 평문으로 전송합니다." : "처음 연결할 때 서버 지문을 확인합니다.";
@@ -586,11 +605,21 @@ sealed class Editor : Window
                 Describe();
                 return;
             }
+#if WINFSP_DEV
+            manualSend.Checked = false;
+#endif
             previousProtocol = protocol.Text;
             password.Clear();
             LayoutFields();
         });
-        OnChoice(method, () => { password.Clear(); LayoutFields(); });
+        OnChoice(method, () =>
+        {
+#if WINFSP_DEV
+            manualSend.Checked = false;
+#endif
+            password.Clear();
+            LayoutFields();
+        });
         OnChoice(scheme, () => { password.Clear(); LayoutFields(); });
         expand.Click += (_, _) => { expanded = !expanded; LayoutFields(); };
         Load += (_, _) => LayoutFields();
@@ -621,6 +650,7 @@ sealed class Editor : Window
             if (existing == null) return true;
             bool deleting = replacement == null;
             int pending = 0, copies = 0;
+            bool requests = false;
             if (editPlan != null)
             {
                 checking = true;
@@ -632,6 +662,8 @@ sealed class Editor : Window
                 try
                 {
                     (pending, copies) = await Task.Run(() => editPlan.ReviewChange(existing, replacement));
+                    if (replacement == null || editPlan.CachePath(existing) != editPlan.CachePath(replacement))
+                        requests = await Task.Run(() => new NewFileRequest(editPlan, existing).HasPending());
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                 {
@@ -651,10 +683,12 @@ sealed class Editor : Window
                 }
                 if (IsDisposed || !Visible || DialogResult != DialogResult.None) return false;
             }
-            if (!deleting && pending == 0 && copies == 0) return true;
+            if (!deleting && pending == 0 && copies == 0 && !requests) return true;
             string message = deleting ? "이 PC에서 드라이브 등록을 삭제할까요?" : "드라이브의 접속 대상을 변경할까요?";
             if (pending + copies > 0)
                 message += $"\n\n미전송 또는 확인 필요 {pending}개 · 현재 작업 사본 {copies}개";
+            if (requests)
+                message += "\n\n확인하지 않은 서버 전송 요청이 있습니다. 변경 후에는 이 등록에서 전송 결과를 조회할 수 없습니다. 취소한 뒤 ‘복구 확인 → 전송 상태’에서 먼저 조회하고 필요한 사본을 저장하세요.";
             message += "\n서버 파일과 PC 저장본은 그대로 유지됩니다.";
             if (!deleting && pending > 0)
                 message += "\n미전송 파일은 새 대상에 보내지 않습니다. 드라이브의 ‘복구 확인’에서 확인하세요.";
@@ -711,7 +745,11 @@ sealed class Editor : Window
                 User = user.Text.Trim(),
                 Key = Key() ? key.Text : "",
                 Https = scheme.Text == "HTTPS",
+#if WINFSP_DEV
+                ReadOnly = !Sftp() || !manualSend.Checked,
+#else
                 ReadOnly = true,
+#endif
                 Usage = basis,
                 PresetVersion = 1,
                 Auto = auto.Checked,

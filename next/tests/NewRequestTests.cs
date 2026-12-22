@@ -5,6 +5,94 @@ using Xunit;
 public class NewRequestTests
 {
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NewUploadRetainsSelectedVersion(bool baseline)
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var home = root.CreateSubdirectory("app").FullName;
+            var p = new Profile { Drive = "T:", Host = "localhost", User = "test", ReadOnly = false };
+            var plan = new MountPlan("unused.exe", home, ServerIdentity.TrustFile(home, p));
+            var pin = new ServerIdentity("ssh-ed25519", Convert.ToBase64String(
+                [0, 0, 0, 11, .. "ssh-ed25519"u8, 0, 0, 0, 32, .. RandomNumberGenerator.GetBytes(32)]));
+            pin.Save(home, p);
+            var store = new NewFileRequest(plan, p);
+            const string name = @"폴더\file.txt";
+            string destination = baseline ? @"폴더\별도 사본.txt" : name;
+            MountTests.WriteStageReceipt(plan, p, name, baseline);
+            var item = Assert.Single(PendingCache.ForReview(plan.WriteRoot(p), plan.CachePath(p)));
+            Assert.True(SftpCreate.FolderConflicts(plan, p, "폴더", default));
+            Assert.True(SftpCreate.FolderConflicts(plan, p, "폴더/FILE.txt/하위", default));
+            Assert.False(SftpCreate.FolderConflicts(plan, p, "폴더2", default));
+            Assert.Throws<RecoveryChanged>(() => SftpSend.Submit(plan, p with { ReadOnly = true }, "", item, destination, default));
+            Assert.Throws<SftpCreate.Rejected>(() => SftpCreate.Create(plan, p with { ReadOnly = true }, "", "dir", true, default));
+            Assert.Throws<OperationCanceledException>(() => SftpSend.Submit(plan, p, "", item, destination, new(true)));
+            Assert.ThrowsAny<IOException>(() => store.HoldCurrent(item, @"다른\file.txt"));
+            Assert.ThrowsAny<IOException>(() => store.HoldCurrent(item, @"폴더\..\file.txt"));
+            Assert.ThrowsAny<IOException>(() => store.HoldCurrent(item, "폴더/file.txt"));
+            MountTests.WriteStageReceipt(plan, p, @"폴더\busy.txt", false);
+            Assert.Throws<SftpCreate.Rejected>(() => store.HoldCurrent(item, @"폴더\BUSY.txt"));
+            File.Delete(Path.Combine(plan.CachePath(p), "stage", @"폴더\busy.txt"));
+            if (baseline)
+            {
+                Assert.Throws<SftpCreate.Rejected>(() => store.HoldCurrent(item, @"폴더\FILE.txt"));
+                Assert.Throws<RecoveryChanged>(() => store.HoldCurrent(item with { Receipt = new StageReceipt(null) }));
+            }
+            Assert.Empty(store.Pending());
+            var entry = new NewFileRequest.Entry(Guid.NewGuid(), destination, store.Target(destination, "/home"),
+                Convert.ToHexString(item.InspectedHash!), pin.Fingerprint) { Source = name };
+            string copy;
+            using (var source = store.HoldCurrent(item, destination))
+            {
+                await Assert.ThrowsAnyAsync<IOException>(() =>
+                    store.BeginWithSnapshot(entry with { Digest = new string('0', 64) }, source, default));
+                Assert.Empty(store.Pending());
+                var canceled = entry with { Id = Guid.NewGuid() };
+                using (var unsent = await store.BeginWithSnapshot(canceled, source, default))
+                {
+                    Assert.Throws<RecoveryChanged>(() => store.ArchiveUnsent(entry, unsent));
+                    store.ArchiveUnsent(canceled, unsent);
+                }
+                Assert.Empty(store.Pending());
+                using var request = await store.BeginWithSnapshot(entry, source, default);
+                await Assert.ThrowsAsync<SftpCreate.Rejected>(() =>
+                    store.BeginWithSnapshot(entry with { Id = Guid.NewGuid() }, source, default));
+                using var snapshot = store.OpenSnapshot(entry, default);
+                copy = snapshot.Name;
+                Assert.ThrowsAny<IOException>(() => File.WriteAllText(copy, "changed"));
+                using var proof = store.Prepare(entry, new(10, 20, 420));
+                Assert.Throws<RecoveryChanged>(() => store.ArchiveUnsent(entry, request));
+            }
+            File.WriteAllText(item.PathOnDisk, "next");
+            var restarted = new NewFileRequest(plan with { }, p with { });
+            var row = Assert.Single(restarted.Review((saved, _) =>
+            {
+                Assert.Equal(entry, saved);
+                return SftpCreate.Confirmation.Confirmed;
+            }));
+            Assert.Equal(destination, row.Name);
+            Assert.Equal(SftpCreate.Confirmation.Confirmed, row.Status);
+            var output = Path.Combine(root.FullName, "export.txt");
+            await restarted.RecoverLocal(row, output);
+            Assert.Equal("local", File.ReadAllText(output));
+            Assert.Equal("next", File.ReadAllText(item.PathOnDisk));
+            File.Delete(item.PathOnDisk);
+            Directory.Delete(Path.GetDirectoryName(item.PathOnDisk)!);
+            Assert.False(PendingCache.HasPending(plan.WriteRoot(p)));
+            Assert.True(SftpCreate.FolderConflicts(plan, p, destination, default));
+            Assert.False(SftpCreate.FolderConflicts(plan, p, "다른 폴더", default));
+            Assert.Throws<SftpCreate.Rejected>(() => SftpCreate.Create(plan, p, "", "dir", true, default));
+            File.WriteAllText(copy, "damaged");
+            Assert.Throws<RecoveryChanged>(() => store.OpenSnapshot(entry, default));
+            Assert.False(restarted.FinishVerified(row, (_, _) => throw new InvalidOperationException()));
+            Assert.Single(restarted.Pending());
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Theory]
     [InlineData("saved")]
     [InlineData("intent")]
     [InlineData("orphan")]

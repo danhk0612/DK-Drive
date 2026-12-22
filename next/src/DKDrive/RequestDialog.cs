@@ -135,6 +135,8 @@ sealed class RequestDialog : Window
                     {
                         SftpCreate.Confirmation.Confirmed => "조회 시점에 서버 파일과 요청 내용이 일치합니다.",
                         SftpCreate.Confirmation.NameConflict => "이름 충돌 · 서버에서 대소문자와 끝의 점·공백을 확인하세요.",
+                        SftpCreate.Confirmation.TemporaryOnly => "임시 파일만 있습니다. PC 사본을 저장하고 새 이름으로 전송하세요.",
+                        SftpCreate.Confirmation.TemporaryAndTarget => "대상과 임시 파일이 모두 있습니다. 덮어쓰지 않고 보류합니다.",
                         SftpCreate.Confirmation.Changed => "서버 파일이 요청과 다릅니다. 두 파일을 유지합니다.",
                         _ => "전송 결과 미확인 · 요청과 PC 저장본을 유지합니다."
                     };

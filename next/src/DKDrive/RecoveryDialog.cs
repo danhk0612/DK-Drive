@@ -494,7 +494,7 @@ sealed class RecoveryDialog : Window
             result.Text = "";
             Tips.SetToolTip(result, null);
             note.ForeColor = Color.SandyBrown;
-            hint.Text = "서버 파일은 변경하지 않았습니다. PC 저장본을 다시 확인하세요.";
+            hint.Text = "PC 저장본을 다시 확인하세요. 전송 요청은 ‘전송 상태’에서 확인할 수 있습니다.";
             note.Text = defaultNote = monitorLost ? "변경 감지가 중단됐습니다. ‘다시 확인’을 누르세요."
                 : "PC 저장본이 변경됐습니다. ‘다시 확인’을 눌러 목록을 갱신하세요.";
             note.Width = open.Right - note.Left;
@@ -919,6 +919,51 @@ sealed class RecoveryDialog : Window
         Controls.AddRange([result, compare, note, serverCopy, footer]);
         if (!working && profile is { Protocol: "SFTP" })
         {
+#if WINFSP_DEV
+            bool CanSend(RecoveryItem item) => !profile.ReadOnly && allowComparison &&
+                item is { Complete: true, Receipt: not null, InspectedHash.Length: 32, Variant: null,
+                    RemovedProfileId: null, RecoveryBase: null, WorkBase: null, HistoryStamp: null } &&
+                item.HasStagePath(plan, profile);
+            if (!keyReview && items.Any(CanSend))
+            {
+                ClientSize = new(ClientSize.Width, ClientSize.Height + 44);
+                MinimumSize = Size;
+                var send = Btn("새 파일 전송…");
+                send.SetBounds(478, 305, 144, 34);
+                send.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                var info = Caption("선택한 PC 저장본을 같은 서버 폴더에 새 파일로 보냅니다.");
+                info.SetBounds(18, 305, 450, 34);
+                info.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+                Controls.AddRange([info, send]);
+                hint.Text = defaultHint = "PC 사본을 저장하거나 서버에 새 파일로 전송하세요. 기존 파일은 유지됩니다.";
+                bool Ready() => list.Enabled && copy.Enabled && !reviewExpired && HostKeyFailure == null &&
+                    list.SelectedItem is RecoveryItem selected && CanSend(selected);
+                void RefreshSend() => send.Enabled = Ready();
+                list.SelectedIndexChanged += (_, _) => RefreshSend();
+                list.EnabledChanged += (_, _) => RefreshSend();
+                copy.EnabledChanged += (_, _) => RefreshSend();
+                compare.EnabledChanged += (_, _) => RefreshSend();
+                RefreshSend();
+                send.Click += (_, _) =>
+                {
+                    if (!Ready() || list.SelectedItem is not RecoveryItem item) return;
+                    if (!File.Exists(plan.KnownHosts))
+                    {
+                        result.Text = "등록된 서버 지문이 없습니다. 읽기 전용 연결로 확인하세요.";
+                        return;
+                    }
+                    using var dialog = new SendAsDialog(plan, profile, item,
+                        owner => RequestSecret(profile, "전송", owner),
+                        () => !reviewExpired && HostKeyFailure == null && ReferenceEquals(list.SelectedItem, item));
+                    dialog.ShowDialog(this);
+                    if (!dialog.Attempted) return;
+                    AuthenticationRejected |= dialog.AuthenticationRejected;
+                    HostKeyFailure ??= dialog.HostKeyFailure;
+                    // Reload both the protected receipt and the request list. Never replay a send.
+                    DialogResult = DialogResult.Retry;
+                };
+            }
+#endif
             var requests = new NewFileRequest(plan, profile);
             bool empty = items.Count == 0;
             if (empty)

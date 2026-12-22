@@ -268,6 +268,19 @@ sealed partial class MainWindow : Window
                 gear.Enabled = false;
                 gear.AccessibleDescription = "연결을 해제한 후 설정을 변경하세요.";
             }
+#if WINFSP_DEV
+            if (!display.Busy && CanCreateFolder(p))
+            {
+                var menu = new ContextMenuStrip();
+                menu.Items.Add("서버에 새 폴더 만들기", null, (_, _) =>
+                    BeginInvoke(() => CreateFolder(p)));
+                menu.Opening += (_, e) => e.Cancel = busy.Contains(p.Id) || !CanCreateFolder(p);
+                gear.ContextMenuStrip = menu;
+                gear.Disposed += (_, _) => menu.Dispose();
+                gear.AccessibleDescription = "서버에 새 폴더 만들기 · 우클릭 또는 Shift+F10";
+                Tips.SetToolTip(gear, gear.AccessibleDescription);
+            }
+#endif
             var state = new Panel
             {
                 AccessibleName = p.Drive + (on ? " 연결됨" : unconfirmed ? " 서버 연결 미확인" : " 연결 안 됨"),
@@ -319,6 +332,40 @@ sealed partial class MainWindow : Window
         Arrange();
         count.Text = $"전체 {profiles.Count}개 · 연결됨 {online.Count}개";
     }
+
+#if WINFSP_DEV
+    bool CanCreateFolder(Profile p) =>
+        !preview && !quitting && !IsDisposed && p.Protocol == "SFTP" && !p.ReadOnly &&
+        profiles.Contains(p) && !online.Contains(p.Id) && !mounts.ContainsKey(p.Id) &&
+        !retryAt.ContainsKey(p.Id) && !pendingHostKeys.Contains(p.Id) && ActionText(p) != "지문 확인";
+
+    void CreateFolder(Profile p)
+    {
+        if (!Enabled || !Visible || !CanCreateFolder(p) || !busy.Add(p.Id)) return;
+        try
+        {
+            var plan = MountPlan.Default with { Root = store.Root, KnownHosts = ServerIdentity.TrustFile(store.Root, p) };
+            using var dialog = new CreateFolderDialog(plan, p, owner =>
+                rejectedCredentials.Contains(p.Id) || p.Secret.Length == 0 ? Prompt(p, owner, "만들기") : p.Secret);
+            dialog.ShowDialog(this);
+            if (dialog.HostKeyFailure is { } failure)
+            {
+                pendingHostKeys.Add(p.Id);
+                Notice(p, failure.Message);
+            }
+            if (dialog.AuthenticationRejected)
+            {
+                rejectedCredentials.Add(p.Id);
+                Notice(p, "인증 대기");
+            }
+        }
+        finally
+        {
+            busy.Remove(p.Id);
+            if (!IsDisposed && !quitting) Render();
+        }
+    }
+#endif
 
     async void Edit(Profile? p)
     {

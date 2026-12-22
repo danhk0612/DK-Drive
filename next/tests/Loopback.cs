@@ -703,7 +703,7 @@ public class Loopback(Xunit.Abstractions.ITestOutputHelper output)
         try
         {
             var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(20));
-            var p = new Profile { Drive = "X:", Host = "127.0.0.1", Port = FreePort(), User = "test", Folder = "/root" };
+            var p = new Profile { Drive = "X:", Host = "127.0.0.1", Port = FreePort(), User = "test", Folder = "/root", ReadOnly = false };
             var plan = new MountPlan("unused.exe", root.FullName, ServerIdentity.TrustFile(root.FullName, p));
             Directory.CreateDirectory(At("files/root"));
             var pem = p with { Key = At("개인 키.pem"), Folder = "" };

@@ -93,6 +93,15 @@ internal static class NewFileObservation
                 if (before == null || after == null) throw new RecoveryChanged();
                 return before == access && after == access;
             });
-        return name == SftpCreate.NameState.Conflict ? SftpCreate.Confirmation.NameConflict : result;
+        if (name == SftpCreate.NameState.Conflict) return SftpCreate.Confirmation.NameConflict;
+        // An interrupted transfer may leave a partial upload. Its name alone proves
+        // neither ownership nor completeness, even when the target also exists.
+        if (entry.Source != null && result == SftpCreate.Confirmation.Unverified &&
+            name is SftpCreate.NameState.Exact or SftpCreate.NameState.Missing &&
+            SftpCreate.CheckName(reader, prefix + ".upload", true, token) &&
+            SftpCreate.InspectName(reader, path, token) == name)
+            return name == SftpCreate.NameState.Exact
+                ? SftpCreate.Confirmation.TemporaryAndTarget : SftpCreate.Confirmation.TemporaryOnly;
+        return result;
     }
 }

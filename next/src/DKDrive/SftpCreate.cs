@@ -104,7 +104,7 @@ internal static class SftpCreate
         return PlainParents() && inspect() && PlainParents();
     }
 
-    internal enum Confirmation { Unverified, Changed, Confirmed, NameConflict }
+    internal enum Confirmation { Unverified, Changed, Confirmed, NameConflict, TemporaryOnly, TemporaryAndTarget }
 
     // A read handle can still refer to an old file after another client replaces its name.
     // Each call to matches must reopen the path. This is an observation, not a lock.
@@ -137,11 +137,29 @@ internal static class SftpCreate
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
 
-    static void CheckPending(MountPlan plan, Profile p)
+    internal static bool FolderConflicts(MountPlan plan, Profile p, string relative, CancellationToken token)
+    {
+        var folder = relative.Replace('/', '\\');
+        bool Overlap(string? path) => string.IsNullOrEmpty(path) ||
+            path.Split('\\').Any(MountPlan.AmbiguousWindowsName) ||
+            path.Equals(folder, StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith(folder + "\\", StringComparison.OrdinalIgnoreCase) ||
+            folder.StartsWith(path + "\\", StringComparison.OrdinalIgnoreCase);
+
+        // A saved edit is retained after confirmation. It must not block independent
+        // directories forever. Unknown cache layouts and unreadable requests still block.
+        var stage = Path.Combine(plan.CachePath(p), "stage");
+        foreach (var item in PendingCache.Inspect(plan.WriteRoot(p), token))
+            if (Overlap(item.Name) || item.PathOnDisk != Path.Combine(stage, item.Name)) return true;
+        return new NewFileRequest(plan, p).Pending().Any(request => Overlap(request.Name));
+    }
+
+    static void CheckPending(MountPlan plan, Profile p, string? folder, CancellationToken token)
     {
         try
         {
-            if (PendingCache.HasPending(plan.WriteRoot(p)))
+            if (folder != null ? FolderConflicts(plan, p, folder, token) :
+                PendingCache.HasPending(plan.WriteRoot(p)) || new NewFileRequest(plan, p).HasPending())
                 throw new Rejected("미전송 파일을 먼저 확인하세요. 서버에 새 항목을 만들지 않았습니다.");
         }
         catch (Exception e) when (e is UnauthorizedAccessException || e is IOException and not Rejected)
@@ -170,12 +188,14 @@ internal static class SftpCreate
     }
 
     internal static void Create(MountPlan plan, Profile p, string secret, string value, bool folder,
-        CancellationToken cancellation)
+        CancellationToken cancellation, bool allowIndependentFolder = false)
     {
         cancellation.ThrowIfCancellationRequested();
+        if (p.ReadOnly || p.Id == Guid.Empty) throw new Rejected("새 파일·폴더 생성이 허용되지 않은 드라이브입니다.");
         string relative = RelativePath(p, value);
         var pin = SavedKey(plan, p) ?? throw new MountPlan.ReadHostKeyFailure(false);
-        CheckPending(plan, p);
+        string? requestedFolder = folder && allowIndependentFolder ? relative : null;
+        CheckPending(plan, p, requestedFolder, cancellation);
         bool submitted = false;
         MountPlan.ReadHostKeyFailure? trustFailure = null;
         try
@@ -196,7 +216,7 @@ internal static class SftpCreate
                 throw new Rejected("같은 이름의 항목이 있거나 상위 폴더를 확인할 수 없습니다.");
             // Login and directory enumeration can outlive the original local checks.
             cancellation.ThrowIfCancellationRequested();
-            CheckPending(plan, p);
+            CheckPending(plan, p, requestedFolder, cancellation);
             var currentPin = SavedKey(plan, p);
             if (currentPin != pin) throw new MountPlan.ReadHostKeyFailure(currentPin != null);
             cancellation.ThrowIfCancellationRequested();
