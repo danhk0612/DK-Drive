@@ -179,6 +179,24 @@ static void CheckInterruptedSave(string mode)
                 mode + " reused a receipt after interruption");
         }
         Held();
+        if (mode == "cleanup")
+        {
+            var saved = Review().Single(i => i.PreviousEdit).PathOnDisk;
+            var folder = Path.GetDirectoryName(saved);
+            File.Copy(saved, Path.Combine(folder, Guid.NewGuid().ToString("N")));
+            var copies = Directory.GetFiles(folder);
+            Check(copies.Length == 2, "expected two recovery candidates");
+            using (File.Open(copies[0], FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                var available = Review();
+                Check(available.Any(i => i.PreviousEdit && i.PathOnDisk == copies[1]) &&
+                    !PcDrive.CanResume(plan, profile, available), "locked history hid a verified copy");
+                using var secondLock = File.Open(copies[1], FileMode.Open, FileAccess.Read, FileShare.None);
+                Check(Review().Single().UnconfirmedStage(plan, profile), "locked copies certified current bytes");
+            }
+            Held();
+            Console.WriteLine("PASS locked snapshots do not hide another verified copy or certify the current edit");
+        }
         Check(fs.Open(path, 0, 3, out node, out file, out _, out _) == 0, "no-op open");
         try { fs.Cleanup(node, file, path, 0); }
         finally { fs.Close(node, file); }
@@ -669,6 +687,33 @@ try
     Console.WriteLine("PASS writer keeps original bytes during preparation, retry and target checks");
 
     fs.ReleaseReads();
+    foreach (string change in new[] { "same-size", "missing-receipt", "extra-file" })
+    {
+        var cmd = new ProcessStartInfo();
+        cmd.ArgumentList.Add("mount");
+        cmd.ArgumentList.Add($"dk{profile.Id:N}:");
+        cmd.Environment["RCLONE_RC_PASS"] = "test";
+        using var session = new PcDrive(plan, profile, cmd, () => throw new IOException("timeout"))
+            { ResumeItems = items };
+        string record = receipts.Record("report.txt");
+        byte[] proof = File.ReadAllBytes(record);
+        try
+        {
+            session.PrepareVolume(1, (_, _) =>
+            {
+                if (change == "same-size") File.WriteAllBytes(stage + report, [78]);
+                if (change == "missing-receipt") File.Delete(record);
+                if (change == "extra-file") File.WriteAllBytes(stage + draft, [79]);
+                return [new Entry("report.txt", false, 1)];
+            });
+            throw new IOException("accepted stale review: " + change);
+        }
+        catch (RecoveryChanged) { }
+        if (change == "same-size") File.WriteAllBytes(stage + report, [77]);
+        if (change == "missing-receipt") File.WriteAllBytes(record, proof);
+        if (change == "extra-file") File.Delete(stage + draft);
+    }
+    Console.WriteLine("PASS resume rejects changed bytes, missing receipts and extra files during startup");
     fs = OpenVolume(items, 4095);
     Check(fs.Open(report, 0, 1, out var node, out var file, out _, out _) == 0, "reopen restored edit");
     try { Check(((FileStream)file).ReadByte() == 77, "restore showed remote bytes instead of the PC edit"); }

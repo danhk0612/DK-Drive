@@ -478,8 +478,17 @@ sealed record StageReceipt(string? Baseline)
                     cancellation.ThrowIfCancellationRequested();
                     if (!Guid.TryParseExact(Path.GetFileName(path), "N", out _)) continue;
                     var candidate = item with { PathOnDisk = path };
-                    using var saved = candidate.OpenSource();
-                    var hash = RecoveryItem.ReviewHash(saved, cancellation);
+                    byte[] hash;
+                    try
+                    {
+                        using var saved = candidate.OpenSource();
+                        hash = RecoveryItem.ReviewHash(saved, cancellation);
+                    }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                    {
+                        // A locked or vanished snapshot says nothing about the next one.
+                        continue;
+                    }
                     if (!CryptographicOperations.FixedTimeEquals(payload.AsSpan(0, 32), hash)) continue;
                     previous = candidate with
                     {

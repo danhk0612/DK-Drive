@@ -24,7 +24,8 @@ public class SftpRecheckTests
             Files[published ? "target" : "upload"] = Edit;
         }
 
-        public Review Check(bool restore = false, Action<int>? duringEditRead = null, Action<int>? duringBackupRead = null)
+        public Review Check(bool restore = false, Action<int>? duringEditRead = null,
+            Action<int>? duringBackupRead = null, Action? afterRename = null)
         {
             int reads = 0, backups = 0;
             return SftpPublishTrial.RecheckExisting("target", "upload", "backup", restore, Files.ContainsKey,
@@ -44,8 +45,97 @@ public class SftpRecheckTests
                     if (!Files.TryAdd(to, Files[from]))
                         throw new Renci.SshNet.Common.SshException("destination occupied");
                     Files.Remove(from);
+                    afterRename?.Invoke();
                 });
         }
+    }
+
+    [Fact]
+    public void RestoreRequiresVerifiedFinalNamesAndVersions()
+    {
+        foreach (string fault in new[] { "backup", "missing", "bytes", "mode", "target" })
+        {
+            var trial = new Trial();
+            var result = trial.Check(true, afterRename: () =>
+            {
+                switch (fault)
+                {
+                    case "backup": trial.Files.Add("backup", new("outside")); break;
+                    case "missing": trial.Files.Remove("upload"); break;
+                    case "bytes": trial.Edit.Bytes = "outside"; break;
+                    case "mode": trial.Edit.Mode = 384; break;
+                    case "target": trial.Writer.Bytes = "outside"; break;
+                }
+            });
+            Assert.Equal(Review.Unverified, result);
+            Assert.Equal(1, trial.Moves);
+            Assert.Same(trial.Writer, trial.Files["target"]);
+        }
+    }
+
+    [Fact]
+    public void ChangedEditDuringBackupReadBlocksConfirmation()
+    {
+        foreach (bool published in new[] { false, true })
+        {
+            var trial = new Trial(published);
+            var result = trial.Check(duringBackupRead: read =>
+            {
+                if (read == 2) trial.Edit.Bytes = "outside";
+            });
+            Assert.Equal(published ? Review.TargetChanged : Review.Unverified, result);
+            Assert.Equal(0, trial.Moves);
+        }
+    }
+
+    [Fact]
+    public void UploadModeChangeDuringRestoreCheckPreventsMove()
+    {
+        // The first backup read precedes the pairs. Read 4 follows the rename probe.
+        foreach (int changeAt in new[] { 2, 3, 4 })
+        {
+            var trial = new Trial();
+            var result = trial.Check(true, duringBackupRead: read =>
+            {
+                if (read == changeAt) trial.Edit.Mode = 384;
+            });
+            Assert.Equal(0, trial.Moves);
+            Assert.Equal(Review.Unverified, result);
+        }
+    }
+
+    [Fact]
+    public void NameConflictDuringOriginalReadPreventsBackupMove()
+    {
+        foreach (bool occupied in new[] { false, true })
+        {
+            var names = new HashSet<string> { "target", "upload" };
+            bool published = SftpPublishTrial.TryPublishNames("target", "upload", "backup", true,
+                names.Contains, path =>
+                {
+                    if (occupied) names.Add("backup");
+                    else names.Remove("upload");
+                    return true;
+                }, () => names.Contains("upload"), (_, _) => throw new IOException("unsafe rename"), null, null);
+            Assert.False(published);
+            Assert.Contains("target", names);
+        }
+
+        // The upload can also vanish while the already moved original is being read.
+        var files = new HashSet<string> { "target", "upload" };
+        int backupReads = 0;
+        Assert.False(SftpPublishTrial.TryPublishNames("target", "upload", "backup", true,
+            files.Contains, path =>
+            {
+                if (path == "backup" && ++backupReads == 2) files.Remove("upload");
+                return true;
+            }, () => files.Contains("upload"), (from, to) =>
+            {
+                Assert.Equal("target", from);
+                Assert.True(files.Remove(from));
+                Assert.True(files.Add(to));
+            }, null, null));
+        Assert.Equal("backup", Assert.Single(files));
     }
 
     [Fact]
@@ -119,13 +209,16 @@ public class SftpRecheckTests
     [Fact]
     public void NewArrivalDuringLastUploadReadBlocksRestore()
     {
-        var trial = new Trial();
-        var result = trial.Check(true, read => { if (read == 2) trial.Files.Add("target", new("outside")); });
-        Assert.Equal(Review.TargetChanged, result);
-        Assert.Equal(0, trial.Moves);
-        Assert.Equal("outside", trial.Files["target"].Bytes);
-        Assert.Same(trial.Writer, trial.Files["backup"]);
-        Assert.Same(trial.Edit, trial.Files["upload"]);
+        foreach (int arrival in new[] { 1, 2, 3, 4 })
+        {
+            var trial = new Trial();
+            var result = trial.Check(true, read => { if (read == arrival) trial.Files.Add("target", new("outside")); });
+            Assert.Equal(Review.TargetChanged, result);
+            Assert.Equal(0, trial.Moves);
+            Assert.Equal("outside", trial.Files["target"].Bytes);
+            Assert.Same(trial.Writer, trial.Files["backup"]);
+            Assert.Same(trial.Edit, trial.Files["upload"]);
+        }
     }
 
     [Fact]

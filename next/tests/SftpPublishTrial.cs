@@ -182,13 +182,8 @@ internal sealed class SftpPublishTrial
         }
         catch (IOException) { return Review.Unverified; }
         string prefix = directory.TrimEnd('/') + "/.dk-" + entry.Id.ToString("N");
-        bool Matches(string path, byte[] hash)
-        {
-            var expected = entry.NewFileAccess ?? entry.OriginalAccess;
-            if (!client.Exists(path) || ReadAccess(client, path) != expected) return false;
-            using var input = client.OpenRead(path);
-            return SHA256.HashData(input).SequenceEqual(hash) && client.Exists(path) && ReadAccess(client, path) == expected;
-        }
+        bool Matches(string path, byte[] hash) =>
+            MatchesVersion(client, path, entry.NewFileAccess ?? entry.OriginalAccess, hash);
         var backup = prefix + ".original";
         var upload = prefix + ".upload";
         // New files have no predecessor. Never restore or replay an interrupted upload.
@@ -196,7 +191,8 @@ internal sealed class SftpPublishTrial
         {
             if (client.Exists(backup) || !client.Exists(entry.Target)) return Review.Unverified;
             if (!Matches(entry.Target, entry.Edited)) return Review.TargetChanged;
-            return client.Exists(upload) ? Review.Unverified : Review.Published;
+            return client.Exists(upload) || client.Exists(backup) || !client.Exists(entry.Target)
+                ? Review.Unverified : Review.Published;
         }
         return RecheckExisting(entry.Target, upload, backup, restore, client.Exists,
             path => Matches(path, entry.Original), path => Matches(path, entry.Edited),
@@ -210,32 +206,32 @@ internal sealed class SftpPublishTrial
     {
         if (!exists(backup)) return Review.Unverified;
         if (!originalIntact(backup)) return Review.BackupChanged;
-        if (exists(target))
+        // A write to either file can overlap the other file's hash. Sample the pair
+        // twice, checking the old writer last. This cannot lock out later writes.
+        Review InspectPair(bool published)
         {
-            if (!editedIntact(target)) return Review.TargetChanged;
-            if (exists(upload)) return Review.Unverified;
-            // A handle opened before the rename can still write to the backup
-            // while we hash the published file. Verify the old version last.
-            if (!originalIntact(backup)) return Review.BackupChanged;
-            return exists(target) && !exists(upload) ? Review.Published : Review.Unverified;
+            string edit = published ? target : upload;
+            for (int pass = 0; pass < 2; pass++)
+            {
+                if (!editedIntact(edit)) return published ? Review.TargetChanged : Review.Unverified;
+                if (!originalIntact(backup)) return Review.BackupChanged;
+                if (!exists(edit)) return Review.Unverified;
+                if (published && exists(upload)) return Review.Unverified;
+                if (!published && exists(target)) return Review.TargetChanged;
+            }
+            return published ? Review.Published : Review.CanRestore;
         }
 
-        Review RecoveryState()
-        {
-            if (!editedIntact(upload)) return Review.Unverified;
-            if (!originalIntact(backup)) return Review.BackupChanged;
-            if (!exists(upload)) return Review.Unverified;
-            return exists(target) ? Review.TargetChanged : Review.CanRestore;
-        }
-
-        var state = RecoveryState();
+        var state = InspectPair(exists(target));
         if (!restore || state != Review.CanRestore) return state;
         if (!checkRename() || exists(target)) return Review.Unverified;
-        state = RecoveryState();
+        state = InspectPair(false);
         if (state != Review.CanRestore) return state;
         try { rename(backup, target); }
         catch (SshException) when (exists(target)) { return Review.TargetChanged; }
-        return originalIntact(target) ? Review.Restored : Review.Unverified;
+        // A successful rename response alone cannot account for all three names.
+        return !exists(backup) && editedIntact(upload) && originalIntact(target) &&
+            exists(upload) && !exists(backup) ? Review.Restored : Review.Unverified;
     }
 
     // Concurrent removal of disposable probes failed on the NAS. Serialize only
@@ -265,8 +261,15 @@ internal sealed class SftpPublishTrial
         }
     }
 
+    static bool MatchesVersion(SftpClient client, string path, Access? expected, byte[] hash)
+    {
+        if (expected == null || !client.Exists(path) || ReadAccess(client, path) != expected) return false;
+        using var input = client.OpenRead(path);
+        return SHA256.HashData(input).SequenceEqual(hash) && client.Exists(path) && ReadAccess(client, path) == expected;
+    }
+
     bool Unchanged() => baseline == null ? !client.Exists(target) :
-        client.Exists(target) && ReadAccess(client, target) == originalAccess && Digest(target).SequenceEqual(baseline);
+        MatchesVersion(client, target, originalAccess, baseline);
 
     public bool Publish(string recoveryCopy, Action? beforeBackup = null, Action? beforeRename = null,
         Action? afterCreate = null)
@@ -302,12 +305,11 @@ internal sealed class SftpPublishTrial
                 }
                 local.CopyTo(output);
             }
-            bool UploadIntact() => ReadAccess(client, Upload) == uploadAccess && Digest(Upload).SequenceEqual(expected);
+            bool UploadIntact() => MatchesVersion(client, Upload, uploadAccess, expected);
             if (!UploadIntact() || !Unchanged()) return false;
             prepared ??= Record(recoveryCopy, entry);
             if (prepared == null || !check.IsConnected) return false;
-            bool OriginalIntact(string path) => client.Exists(path) && ReadAccess(client, path) == originalAccess &&
-                Digest(path).SequenceEqual(baseline!);
+            bool OriginalIntact(string path) => MatchesVersion(client, path, originalAccess, baseline!);
             if (!TryPublishNames(target, Upload, Backup, baseline != null, client.Exists, OriginalIntact, UploadIntact,
                 (from, to) => client.RenameFile(from, to, false), beforeBackup, beforeRename)) return false;
             return Journal != null &&
@@ -324,6 +326,7 @@ internal sealed class SftpPublishTrial
         {
             beforeBackup?.Invoke();
             if (exists(backup) || !uploadIntact() || !originalIntact(target)) return false;
+            if (!exists(upload) || exists(backup)) return false;
             rename(target, backup);
             // An unexpected backup may belong to another writer. Only explicit
             // recovery can restore a verified original into an unoccupied name.
@@ -332,7 +335,7 @@ internal sealed class SftpPublishTrial
         // Never use posix-rename here. A new arrival wins and both copies remain.
         beforeRename?.Invoke();
         if (!uploadIntact() || (replace && !originalIntact(backup))) return false;
-        if ((!replace && exists(backup)) || exists(target)) return false;
+        if (!exists(upload) || exists(backup) != replace || exists(target)) return false;
         try { rename(upload, target); }
         catch (SshException) when (exists(target)) { return false; }
         return true;
