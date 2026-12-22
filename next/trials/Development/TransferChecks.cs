@@ -15,10 +15,85 @@ static class TransferChecks
 
     internal static async Task Run()
     {
+        foreach (string change in new[] { "modified", "replaced", "retire", "held" }) CheckDiskCache(change);
         foreach (int size in new[] { 65536, 65537 })
-        foreach (string mode in new[] { "stable", "retry", "changing", "cancel", "disconnect",
+        foreach (string mode in new[] { "stable", "retry", "changing", "cancel", "disconnect", "resize", "empty",
             "parallel-cancel", "parallel-disconnect" })
             await Check(size, mode);
+        await Check(0, "resize");
+    }
+
+    static void CheckDiskCache(string change)
+    {
+        var temp = Directory.CreateTempSubdirectory("dk-cache-check-");
+        try
+        {
+            var reads = temp.CreateSubdirectory("reads");
+            var data = new byte[65537];
+            string first = Path.Combine(reads.FullName, "1");
+            int calls = 0;
+            var fs = new PcDrive.EditVolume(temp.CreateSubdirectory("stage").FullName,
+                temp.CreateSubdirectory("history").FullName, null, _ => [new Entry("data", false, data.Length)],
+                (_, _, _) =>
+                {
+                    string path = Path.Combine(reads.FullName, (++calls).ToString());
+                    File.WriteAllBytes(path, data);
+                    return new Downloaded(path, Convert.ToHexString(SHA256.HashData(data)));
+                }, new Profile { DirTime = 120 }) { CacheLimit = 1 << 20, ReportChanges = _ => { } };
+            fs.LoadRoot();
+            if (fs.Open(@"\data", 0, 1, out var n, out var d, out _, out _) != 0) throw new IOException("initial read");
+            bool held = change is "held" or "replaced";
+            if (!held) fs.Close(n, d);
+            var changed = (byte[])data.Clone();
+            changed[^1] = 93;
+            try
+            {
+                if (change == "held")
+                {
+                    try
+                    {
+                        using var writer = File.Open(first, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                        throw new InvalidOperationException("active cache permits in-place writes");
+                    }
+                    catch (IOException e) when ((e.HResult & 65535) == 32) { }
+                }
+                else
+                {
+                    var stamp = File.GetLastWriteTimeUtc(first);
+                    if (held) File.Move(first, first + ".moved");
+                    File.WriteAllBytes(first, changed);
+                    File.SetLastWriteTimeUtc(first, stamp);
+                    if (change != "retire")
+                    {
+                        int status = fs.Open(@"\data", 0, 1, out var node, out var file, out _, out _);
+                        if (status >= 0)
+                        {
+                            fs.Close(node, file);
+                            throw new IOException("accepted " + change + " cache");
+                        }
+                        if (file != null || fs.Open(@"\data", 0, 1, out node, out file, out _, out _) != 0)
+                            throw new IOException("cannot recover cache miss");
+                        try
+                        {
+                            if (calls != 2 || !SHA256.HashData((Stream)file).SequenceEqual(SHA256.HashData(data)))
+                                throw new IOException("stale retry");
+                        }
+                        finally { fs.Close(node, file); }
+                    }
+                }
+                if (held && !SHA256.HashData((Stream)d).SequenceEqual(SHA256.HashData(data)))
+                    throw new IOException("previous handle changed");
+            }
+            finally
+            {
+                if (held) fs.Close(n, d);
+                fs.ReleaseReads();
+            }
+            if (change == "held" ? reads.GetFiles().Length != 0 : !File.ReadAllBytes(first).SequenceEqual(changed))
+                throw new IOException("cache ownership mismatch");
+            Console.WriteLine($"PASS disk cache {change} preserves ownership and verified bytes");
+        }
+        finally { temp.Delete(true); }
     }
 
     static async Task Check(int size, string mode)
@@ -29,12 +104,14 @@ static class TransferChecks
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
         var previous = new byte[size];
-        var current = new byte[size];
-        current[size / 2] = 77;
+        int listed = size;
+        bool resized = mode is "resize" or "empty";
+        var current = new byte[mode == "empty" ? 0 : mode == "resize" ? (size == 65537 ? 65536 : 65537) : size];
+        if (current.Length > 0) current[current.Length / 2] = 77;
         bool parallel = mode.StartsWith("parallel-");
         var peer = new byte[size == 65536 ? 65537 : 65536];
         peer[peer.Length / 2] = 93;
-        int requests = parallel || mode == "recovery" ? 6 : mode is "retry" or "changing" or "disconnect" ? 4 : 2;
+        int requests = parallel || mode == "recovery" ? 6 : resized || mode is "retry" or "changing" or "disconnect" ? 4 : 2;
         var targets = new Dictionary<string, string>();
         int gets = 0;
         long sent = 0;
@@ -63,7 +140,8 @@ static class TransferChecks
                 using var client = await server.AcceptTcpClientAsync(timeout.Token);
                 bool interrupt = mode == "recovery" ? i == 3 : i == 1 && mode is "cancel" or "disconnect";
                 bool stale = mode == "recovery" ? i < 4 : mode == "changing" && i % 2 == 0 || mode == "retry" && i == 0;
-                await Reply(client, "object", stale ? previous : current, interrupt);
+                if (resized && i == 1) Volatile.Write(ref listed, current.Length);
+                await Reply(client, "object", stale || (resized && i == 0) ? previous : current, interrupt);
                 if (interrupt && mode == "cancel") cancel.Cancel();
             }
         }
@@ -78,7 +156,7 @@ static class TransferChecks
             using var reader = new Reader(port, "test") { VerifyDownloads = true };
             CancellationToken Token(string name) => name == "peer" ? timeout.Token : cancel.Token;
             var fs = new PcDrive.EditVolume(stage, Area("history"), new Receipts(temp.FullName, profile.Id),
-                _ => [new Entry("object", false, size), new Entry("peer", false, peer.Length)], (name, length, refresh) =>
+                _ => [new Entry("object", false, Volatile.Read(ref listed)), new Entry("peer", false, peer.Length)], (name, length, refresh) =>
                 {
                     using var linked = CancellationTokenSource.CreateLinkedTokenSource(refresh, Token(name));
                     string file = Path.Combine(reads, Guid.NewGuid().ToString("N"));
@@ -212,6 +290,7 @@ static class TransferChecks
                     "cancel" => size + 1,
                     "disconnect" => 3 * size + 1,
                     "recovery" => 5 * size + 1,
+                    _ when resized => size + 3 * current.Length,
                     _ when parallel => size + 1 + 4 * peer.Length,
                     _ => requests * size
                 };

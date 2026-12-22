@@ -756,5 +756,37 @@ try
     Check(File.ReadAllBytes(last) is [77] && File.ReadAllBytes(partial) is [99] &&
         !PcDrive.CanResume(plan, profile, Pending()), "export lost a version or enabled resume");
     Console.WriteLine("PASS interrupted replacement keeps both versions and remains on hold after export");
+    string archive = Path.Combine(root.FullName, "archive");
+    string preserved = await previous.Preserve(archive, profile.Id);
+    List<RecoveryItem> RemovedCopies()
+    {
+        var rows = new List<RecoveryItem> { previous with { RemovedProfileId = profile.Id } };
+        RecoveryItem.AppendSavedCopies(archive, [], rows);
+        return rows;
+    }
+    Check(RemovedCopies().Count == 1, "verified history appeared twice after profile removal");
+    File.WriteAllBytes(preserved, [78]);
+    Check(RemovedCopies().Count == 2 && File.ReadAllBytes(preserved) is [78],
+        "edited archive copy was hidden or overwritten");
+    Console.WriteLine("PASS verified history appears once and changed archive copies stay visible");
+    foreach (string suffix in new[] { ".", " " })
+    {
+        string plain = Path.Combine(root.FullName, "ambiguous.txt");
+        try
+        {
+            await plan.ExportLocalCopy(previous, plain + suffix, default);
+            throw new InvalidOperationException("ambiguous recovery name accepted");
+        }
+        catch (IOException) { }
+        Check(!File.Exists(plain), "export silently used a different file name");
+        try
+        {
+            await incomplete.ExportStage(plan, profile, plain + suffix, default);
+            throw new InvalidOperationException("ambiguous stage export accepted");
+        }
+        catch (IOException) { }
+        Check(!File.Exists(plain), "stage export silently used a different file name");
+    }
+    Console.WriteLine("PASS local recovery export rejects trailing dots and spaces");
 }
 finally { root.Delete(true); }

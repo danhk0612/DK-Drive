@@ -264,8 +264,9 @@ static void CheckSharedBudget()
             _ => [new Entry("file", false, 65537)], (_, _) =>
             {
                 string path = Path.Combine(reads.FullName, (++calls).ToString());
-                File.WriteAllBytes(path, new byte[65537]);
-                return new Downloaded(path, "test");
+                var data = new byte[65537];
+                File.WriteAllBytes(path, data);
+                return new Downloaded(path, Convert.ToHexString(SHA256.HashData(data)));
             }, _ => throw new IOException(), () => { }, 60000, 1 << 20)
         { CacheLimit = 3 * 4096 + 69632 };
         fs.CountExistingCopies(reads.FullName, preview.FullName);
@@ -306,8 +307,9 @@ static void CheckStaleReads()
             (_, _) =>
             {
                 var path = Path.Combine(reads.FullName, (++calls).ToString());
-                File.WriteAllBytes(path, new byte[65537]);
-                return new Downloaded(path, "hash");
+                var data = new byte[65537];
+                File.WriteAllBytes(path, data);
+                return new Downloaded(path, Convert.ToHexString(SHA256.HashData(data)));
             }, _ => throw new IOException(), () => { }, 60000, 1 << 20)
         { CacheLimit = 4096 + 69632 };
         fs.CountExistingCopies(reads.FullName, temp.CreateSubdirectory("preview").FullName);
@@ -676,7 +678,7 @@ static void CheckReusedNames()
     finally { temp.Delete(true); }
 }
 CheckReusedNames();
-static void CheckEditRefresh(bool duringCopy, int interruptions)
+static void CheckEditRefresh(bool duringCopy, int interruptions, bool reading = false)
 {
     var temp = Directory.CreateTempSubdirectory("dk-edit-refresh-");
     try
@@ -699,19 +701,19 @@ static void CheckEditRefresh(bool duringCopy, int interruptions)
             () => { if (duringCopy && calls <= interruptions) fs.RequestRefresh(); })
         { CacheLimit = 2 * 69632 };
         const string path = @"\target";
-        int status = fs.Open(path, 0, 3, out var n, out var d, out _, out _);
-        Check(calls == 2, "unexpected writer retry count");
+        int status = fs.Open(path, 0, reading ? 1u : 3u, out var n, out var d, out _, out _);
+        Check(calls == 2, "unexpected open retry count");
         if (interruptions == 2)
-            Check(status < 0 && d == null, "writer accepted a second superseded copy");
+            Check(status < 0 && d == null, "accepted a second superseded copy");
         else
         {
-            Check(status == 0 && ((FileStream)d).ReadByte() == 2, "opened obsolete writer bytes");
+            Check(status == 0 && ((FileStream)d).ReadByte() == 2, "opened obsolete bytes");
             fs.Cleanup(n, d, path, 0);
             fs.Close(n, d);
         }
         fs.ReleaseReads();
         Check(!temp.EnumerateFiles("*", SearchOption.AllDirectories).Any(), "unclaimed edit data");
-        Console.WriteLine($"PASS edit refresh during {(duringCopy ? "copy" : "download")} interrupted {interruptions} times");
+        Console.WriteLine($"PASS refresh during {(reading ? "cache verification" : duringCopy ? "copy" : "download")} interrupted {interruptions} times");
     }
     finally { temp.Delete(true); }
 }
@@ -719,6 +721,7 @@ foreach (int interruptions in new[] { 1, 2 })
 {
     CheckEditRefresh(false, interruptions);
     CheckEditRefresh(true, interruptions);
+    CheckEditRefresh(true, interruptions, reading: true);
 }
 
 static void CheckEditSeed(string damage)
@@ -1184,6 +1187,13 @@ sealed class RefreshingPreview(string stage, string history, Func<string, long, 
     : TrialDrive(stage, "", history, null, _ => [new Entry("target", false, 65537)], fetch,
         _ => throw new IOException(), () => { }, 60000, 1 << 20)
 {
+    protected override bool VerifyRead(FileStream input, string expected)
+    {
+        bool valid = base.VerifyRead(input, expected);
+        interrupt();
+        return valid;
+    }
+
     protected override bool CopyVerified(FileStream input, FileStream output, string expected, long length)
     {
         bool valid = base.CopyVerified(input, output, expected, length);

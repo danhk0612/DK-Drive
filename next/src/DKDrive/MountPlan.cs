@@ -372,14 +372,24 @@ sealed record MountPlan(string Exe, string Root, string KnownHosts)
         return (status, pair.Equal ? null : new ServerVersion(WorkRoot(p), path, pair.ServerHash));
     }
 
+    internal static string NormalizeExportDestination(string destination)
+    {
+        // Check before normalization too. Windows can silently trim the final component.
+        string leaf = Path.GetFileName(destination);
+        destination = Path.GetFullPath(destination);
+        if (AmbiguousWindowsName(leaf) ||
+            destination[Path.GetPathRoot(destination)!.Length..].Split('\\').Any(AmbiguousWindowsName))
+            throw new IOException("Windows에서 사용할 수 있는 새 파일 이름을 선택하세요.");
+        return destination;
+    }
+
     internal static string CheckServerDestination(Profile p, string destination)
     {
-        destination = Path.GetFullPath(destination);
+        destination = NormalizeExportDestination(destination);
         string volume = Path.GetPathRoot(destination)!;
         if (volume.Length != 3 || !char.IsAsciiLetter(volume[0]) ||
             (p.Drive.Length != 0 && volume.StartsWith(p.Drive, StringComparison.OrdinalIgnoreCase)) ||
-            new DriveInfo(volume).DriveType is not (DriveType.Fixed or DriveType.Removable) ||
-            destination[volume.Length..].Split('\\').Any(AmbiguousWindowsName))
+            new DriveInfo(volume).DriveType is not (DriveType.Fixed or DriveType.Removable))
             throw new IOException("PC 드라이브에서 새 파일 이름을 선택하세요.");
         RecoveryItem.CheckWorkPath(volume, destination);
         if (File.Exists(destination) || Directory.Exists(destination))

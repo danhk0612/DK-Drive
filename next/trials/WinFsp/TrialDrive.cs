@@ -194,7 +194,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
     }
 
     // Only delete through the verified handle, never through a path that
-    // could have been reused. After a delayed cleanup, also check the bytes.
+    // could have been reused. Even before the first cleanup the bytes may change.
     bool RemoveRead(string path, Allocation copy)
     {
         try
@@ -204,7 +204,7 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                 FileSystemRights.Read | FileSystemRights.Delete, copy.RetryDelete ? FileShare.None : FileShare.Read,
                 65536, FileOptions.SequentialScan, null);
             if (copy.ReadId == null || Identity(file.SafeFileHandle) != copy.ReadId ||
-                (copy.RetryDelete && Convert.ToHexString(SHA256.HashData(file)) != copy.ReadHash))
+                Convert.ToHexString(SHA256.HashData(file)) != copy.ReadHash)
             {
                 // Keep charging the unowned file, but never try to delete it again.
                 copy.RetryDelete = false;
@@ -985,6 +985,12 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
                 }
                 else path = cache.Path;
             }
+            if (!write && allocations.TryGetValue(path, out var tracked) && tracked.ReadHash != null)
+            {
+                d = OpenReadCache(name, path, node, tracked, out bool superseded);
+                if (superseded && retryLength) return OpenFile(raw, access, out n, out d, out info, false);
+                return d == null ? STATUS_IO_DEVICE_ERROR : GetFileInfo(n, d, out info);
+            }
             try
             {
                 d = new FileStream(path, FileMode.Open, write ? FileAccess.ReadWrite : FileAccess.Read,
@@ -1004,6 +1010,49 @@ class TrialDrive(string stage, string prefix, string history, Receipts receipts,
         }
         return GetFileInfo(n, d, out info);
     }
+    // Pin the exact file through verification and delivery. A refresh may
+    // remove its name while the development dispatcher releases its lock.
+    FileStream OpenReadCache(string name, string path, Node node, Allocation copy, out bool superseded)
+    {
+        superseded = false;
+        long version = generationId;
+        FileStream input = null;
+        bool accepted = false;
+        copy.Handles++;
+        try
+        {
+            RecoveryItem.CheckWorkPath(Parent(stage), path);
+            input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+                1, FileOptions.None);
+            if (copy.ReadId == null || Identity(input.SafeFileHandle) != copy.ReadId ||
+                !VerifyRead(input, copy.ReadHash)) return null;
+            input.Position = 0;
+            superseded = !node.Linked || node.Name != name || !ReadCurrent(version) || Offline ||
+                local.Contains(name) || reads.GetValueOrDefault(name)?.Path != path;
+            if (superseded) return null;
+            accepted = true;
+            return input;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+        finally
+        {
+            if (!accepted)
+            {
+                input?.Dispose();
+                if (--copy.Handles == 0 && copy.Deleted) ForgetCopy(path);
+                if (reads.GetValueOrDefault(name)?.Path == path)
+                {
+                    reads.Remove(name);
+                    Retire(path);
+                    if (ReadCurrent(version)) RequestRefresh();
+                }
+            }
+        }
+    }
+
+    protected virtual bool VerifyRead(FileStream input, string expected) =>
+        Convert.ToHexString(SHA256.HashData(input)) == expected;
+
     // Hash the bytes copied from this handle, not a later reopen of the path.
     // A prior server revision may differ from this download after a refresh.
     bool CopyPreview(Downloaded cache, string path, long length)

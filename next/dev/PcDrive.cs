@@ -667,13 +667,19 @@ sealed class PcDrive : IDisposable
         bool downloading;
         int copying;
         protected override bool DiskReadActive => downloading || copying != 0;
-        protected override bool CopyVerified(FileStream input, FileStream output, string expected, long length)
+        protected override bool VerifyRead(FileStream input, string expected) =>
+            VerifyOutsideGate(() => base.VerifyRead(input, expected));
+
+        protected override bool CopyVerified(FileStream input, FileStream output, string expected, long length) =>
+            VerifyOutsideGate(() => base.CopyVerified(input, output, expected, length));
+
+        bool VerifyOutsideGate(Func<bool> verify)
         {
             opening++;
             copying++;
             Monitor.Exit(gate);
             bool valid;
-            try { valid = base.CopyVerified(input, output, expected, length); }
+            try { valid = verify(); }
             finally
             {
                 Monitor.Enter(gate);

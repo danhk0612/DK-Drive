@@ -151,6 +151,8 @@ record RecoveryItem(string PathOnDisk, string Name, bool Complete, string Reason
         }
     }
 
+    string ArchiveName => Path.GetFileName(PreviousEdit ? Name : PathOnDisk);
+
     internal static void AppendSavedCopies(string root, HashSet<Guid> registered, List<RecoveryItem> items,
         CancellationToken cancellation = default, Action? unavailable = null)
     {
@@ -158,7 +160,7 @@ record RecoveryItem(string PathOnDisk, string Name, bool Complete, string Reason
         // FindCopy only offers the original leaf name. A version folder identifies
         // the expected bytes, not the current contents of every file in it.
         var existing = items.Where(x => x.InspectedHash != null)
-            .Select(x => (x.RemovedProfileId, x.PathId, Convert.ToHexString(x.InspectedHash!), Path.GetFileName(x.PathOnDisk)))
+            .Select(x => (x.RemovedProfileId, x.PathId, Convert.ToHexString(x.InspectedHash!), x.ArchiveName))
             .ToHashSet();
         var options = new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false };
         // An occupied profile, path or version directory is not an empty archive.
@@ -277,7 +279,7 @@ record RecoveryItem(string PathOnDisk, string Name, bool Complete, string Reason
         var digest = await CheckedHash(source, cancellation);
         string hash = Convert.ToHexString(digest);
         string dir = Path.Combine(parent, hash);
-        string name = Path.GetFileName(PreviousEdit ? Name : PathOnDisk);
+        string name = ArchiveName;
         async Task<bool> Matches(string path)
         {
             CheckWorkPath(root, path);
@@ -351,7 +353,7 @@ record RecoveryItem(string PathOnDisk, string Name, bool Complete, string Reason
         cancellation.ThrowIfCancellationRequested();
         if (!Complete) throw new IOException("전체 파일이 있는지 확인할 수 없습니다.");
         // Saving into stage would make the exported copy look like a new pending edit.
-        destination = Path.GetFullPath(destination);
+        destination = MountPlan.NormalizeExportDestination(destination);
         if (ExportExcludedRoot != null && destination.StartsWith(
                 Path.TrimEndingDirectorySeparator(Path.GetFullPath(ExportExcludedRoot)) + Path.DirectorySeparatorChar,
                 StringComparison.OrdinalIgnoreCase))
