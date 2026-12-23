@@ -178,7 +178,93 @@ sealed class Reader(int port) : IDisposable
         cancel.ThrowIfCancellationRequested();
     }
 
-    HttpResponseMessage OpenRemote(string relative, string fs, int control, string secret, CancellationToken cancel)
+    // One response per sequential open. Never serve file bytes from the listing.
+    internal sealed class RemoteRead : IDisposable
+    {
+        readonly Func<long, HttpResponseMessage> open;
+        readonly CancellationToken session;
+        readonly Action<CancellationToken> timeout;
+        readonly DateTimeOffset? modified;
+        HttpResponseMessage current;
+        long position;
+        internal long Length { get; }
+        internal ulong LastWrite => modified is { } stamp && stamp.UtcDateTime >= DateTime.FromFileTimeUtc(0)
+            ? (ulong)stamp.UtcDateTime.ToFileTimeUtc() : 0;
+
+        internal RemoteRead(Func<long, HttpResponseMessage> open, CancellationToken session, Action<CancellationToken> timeout = null)
+        {
+            this.open = open;
+            this.session = session;
+            this.timeout = timeout;
+            current = open(0);
+            if (current.StatusCode != HttpStatusCode.OK || current.Content.Headers.ContentLength is not long size)
+            {
+                current.Dispose();
+                throw new IOException("Missing file length");
+            }
+            Length = size;
+            modified = current.Content.Headers.LastModified;
+        }
+
+        readonly Lock sync = new();
+        internal int Read(long offset, byte[] buffer, int count)
+        {
+            lock (sync)
+            {
+                session.ThrowIfCancellationRequested();
+                if (current == null) throw new IOException("Closed read");
+                if (offset >= Length || count == 0) return 0;
+                try
+                {
+                    if (offset != position)
+                    {
+                        current.Dispose();
+                        current = open(offset);
+                        var headers = current.Content.Headers;
+                        var range = headers.ContentRange;
+                        if (modified == null || headers.LastModified != modified ||
+                            headers.ContentLength != Length - offset ||
+                            (offset == 0 ? current.StatusCode != HttpStatusCode.OK :
+                                current.StatusCode != HttpStatusCode.PartialContent ||
+                                range?.Unit != "bytes" || range.From != offset ||
+                                range.To != Length - 1 || range.Length != Length))
+                            throw new RevisionChanged();
+                        position = offset;
+                    }
+                    int wanted = (int)Math.Min(Length - offset, count);
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(session);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(10));
+                    current.Content.ReadAsStream().ReadExactlyAsync(buffer.AsMemory(0, wanted), timeout.Token)
+                        .AsTask().GetAwaiter().GetResult();
+                    session.ThrowIfCancellationRequested();
+                    position += wanted;
+                    return wanted;
+                }
+                catch (Exception error)
+                {
+                    if (error is OperationCanceledException && !session.IsCancellationRequested) timeout?.Invoke(session);
+                    current?.Dispose();
+                    current = null;
+                    throw;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (sync)
+            {
+                current?.Dispose();
+                current = null;
+            }
+        }
+    }
+
+    internal RemoteRead OpenStream(string relative, string fs, int control, string secret, CancellationToken token,
+        Action<CancellationToken> timeout) =>
+        new(offset => OpenRemote(relative, fs, control, secret, token, offset), token, timeout);
+
+    HttpResponseMessage OpenRemote(string relative, string fs, int control, string secret, CancellationToken cancel, long offset = 0)
     {
         if (fs.Length < 35 || !fs.StartsWith("dk", StringComparison.Ordinal) || fs[34] != ':' ||
             !Guid.TryParseExact(fs.AsSpan(2, 32), "N", out _) || fs.AsSpan(35).IndexOfAny('[', ']') >= 0 ||
@@ -188,8 +274,9 @@ sealed class Reader(int port) : IDisposable
         using var request = new HttpRequestMessage(HttpMethod.Get,
             $"http://127.0.0.1:{control}/[{Uri.EscapeDataString(fs)}]/{target}");
         request.Headers.Authorization = new("Basic", Convert.ToBase64String(Encoding.ASCII.GetBytes("dk:" + secret)));
+        if (offset > 0) request.Headers.Range = new(offset, null);
         var response = http.Send(request, HttpCompletionOption.ResponseHeadersRead, cancel);
-        if (response.StatusCode == HttpStatusCode.OK) return response;
+        if (response.StatusCode == (offset == 0 ? HttpStatusCode.OK : HttpStatusCode.PartialContent)) return response;
         response.Dispose();
         throw new IOException("Object unavailable");
     }

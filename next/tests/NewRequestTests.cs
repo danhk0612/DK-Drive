@@ -5,6 +5,46 @@ using Xunit;
 public class NewRequestTests
 {
     [Fact]
+    public async Task ConcurrentScratchChecksRequireEveryAbsence()
+    {
+        var pending = new Dictionary<string, TaskCompletionSource<bool>>();
+        Task<bool> Exists(string path, CancellationToken token)
+        {
+            var reply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            pending.Add(path, reply);
+            return reply.Task;
+        }
+        var result = NewFileObservation.ScratchAbsent("/p", Exists, default);
+        Assert.Equal(4, pending.Count);
+        pending["/p.upload"].SetResult(false);
+        pending["/p.b"].SetResult(true);
+        pending["/p.a"].SetResult(false);
+        Assert.False(result.IsCompleted);
+        pending["/p.original"].SetResult(false);
+        Assert.False(await result);
+        Assert.True(await NewFileObservation.ScratchAbsent("/p", (_, _) => Task.FromResult(false), default));
+        await Assert.ThrowsAsync<IOException>(() => NewFileObservation.ScratchAbsent("/p",
+            (name, _) => name == "/p.a" ? throw new IOException() : Task.FromResult(false), default));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            NewFileObservation.ScratchAbsent("/p", Exists, new CancellationToken(true)));
+    }
+
+    [Fact]
+    public void UploadListingChecksBothNames()
+    {
+        static SftpCreate.NameState Check(params string[] names) =>
+            SftpCreate.InspectNames(names, ".upload", missingLeaf: "file.txt");
+        Assert.Equal(SftpCreate.NameState.Exact, Check(".upload", "other"));
+        Assert.Equal(SftpCreate.NameState.Missing, Check("other"));
+        Assert.Equal(SftpCreate.NameState.Conflict, Check(".upload", ".UPLOAD"));
+        foreach (var name in new[] { "file.txt", "FILE.txt", "file.txt. " })
+        {
+            Assert.Equal(SftpCreate.NameState.Conflict, Check(name, ".upload"));
+            Assert.Equal(SftpCreate.NameState.Conflict, Check(".upload", name));
+        }
+    }
+
+    [Fact]
     public void BatchSeparatesSessionsAndExpiresAtFileLimit()
     {
         using var batch = new NewFileObservation.Batch();

@@ -6,13 +6,23 @@ record Performance(bool Network, string Cache, int SizeGB, int Hours, int WriteB
     public static Performance From(Profile p) => new(p.Network, p.Cache, p.SizeGB, p.Hours, p.WriteBack,
         p.DirTime, p.BufferMB, p.Transfers, p.Bandwidth, p.Timeout, p.Protocol == "SFTP" ? p.SftpRequests : 0);
 
-    // Only the PC overlay checks the complete download before serving bytes.
+    // The WinFsp views refresh content independently of their listing lifetime.
     // A direct rclone read must not inherit its non-zero listing lifetime.
     public static Performance Recommended(string protocol, string usage, bool overlay)
     {
         var preset = For(protocol, usage);
-        if (!overlay || protocol != "SFTP" || preset.DirTime != 0) return preset;
+        if (protocol != "SFTP" || preset.DirTime != 0) return preset;
+        if (!overlay) return usage == "일반 NAS" ? preset with { DirTime = 5 } : preset;
         return preset with { DirTime = 5, SftpRequests = usage == "일반 NAS" ? 4 : preset.SftpRequests };
+    }
+
+    internal static bool StreamReadOnly(Profile p, bool recoveryHold)
+    {
+        if (recoveryHold || !p.LocalReadOnly || p.Protocol != "SFTP" || p.Usage != "일반 NAS" ||
+            p.Folder.IndexOfAny(['[', ']']) >= 0 || p.Cache != "writes") return false;
+        var preset = For(p.Protocol, p.Usage);
+        return preset.DirTime == 0 && (p.DirTime == 5 ||
+            (p.PresetVersion == 1 && From(p) == preset));
     }
 
     public static Profile UpgradeOverlayPreset(Profile p)

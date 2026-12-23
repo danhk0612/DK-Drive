@@ -30,8 +30,9 @@ sealed partial class Mount
     internal string EditStatus => pc?.Status ?? "준비";
 
     internal async Task StartPc(MountPlan plan, Profile profile, ProcessStartInfo command, string secret,
-        List<RecoveryItem>? resume = null, bool explorerWrites = false)
+        List<RecoveryItem>? resume = null, bool explorerWrites = false, bool streamReads = false)
     {
+        if (streamReads && (!profile.LocalReadOnly || resume != null || explorerWrites)) throw new RecoveryChanged();
         if (explorerWrites && (profile.ReadOnly || resume != null)) throw new RecoveryChanged();
         if (profile.Protocol != "SFTP" || command.ArgumentList.Count < 3 ||
             command.ArgumentList[0] != "mount" || command.ArgumentList[2] != profile.Drive ||
@@ -52,6 +53,7 @@ sealed partial class Mount
             ?? throw new MountPlan.ReadHostKeyFailure(false);
         pc = new PcDrive(plan, profile, command, ReportNetworkFailure)
         {
+            StreamReads = streamReads,
             ResumeItems = resume,
             Writes = explorerWrites && pin != null ? new ExplorerWrites(plan, profile, secret, pin) : null,
             CaptureBase = pin == null ? null : (name, digest, token) =>
@@ -66,6 +68,7 @@ sealed partial class PcDrive : IDisposable
 {
     readonly Profile profile;
     readonly MountPlan plan;
+    readonly string? networkPrefix;
     readonly string remote, controlToken, token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
     Reader? reader;
     FileSystemHost? host;
@@ -74,7 +77,9 @@ sealed partial class PcDrive : IDisposable
     public bool Attached => host != null;
     public bool HasLocalChanges => volume is { Edited: true } or { Failed: true };
     public bool TryReserveReconnect() => Attached && volume!.TryReserveReconnect();
-    public string Status => volume?.ExplorerStatus ?? (volume?.Failed == true ? "PC 저장 상태 확인 필요 · 서버 미전송"
+    internal bool StreamReads { get; init; }
+    public string Status => StreamReads ? "읽기 전용" + (notifications?.Warning ?? "") :
+        volume?.ExplorerStatus ?? (volume?.Failed == true ? "PC 저장 상태 확인 필요 · 서버 미전송"
         : volume?.LastSpaceIssue switch
         {
             DriveVolume.SpaceIssue.Cache => CacheWarning,
@@ -97,6 +102,8 @@ sealed partial class PcDrive : IDisposable
         this.plan = plan;
         profile = p;
         remote = cmd.ArgumentList[1];
+        int label = cmd.ArgumentList.IndexOf("--volname");
+        if (label >= 0 && p.Network) networkPrefix = cmd.ArgumentList[label + 1][1..];
         controlToken = cmd.Environment["RCLONE_RC_PASS"]!;
     }
 
@@ -141,6 +148,8 @@ sealed partial class PcDrive : IDisposable
         // Changing Network on the profile would disable NAS idle pooling.
         int network = Mount.OptionIndex(cmd, "--network-mode");
         if (network >= 0) a.RemoveAt(network);
+        int label = cmd.ArgumentList.IndexOf("--volname");
+        if (label >= 0) { a.RemoveAt(label + 1); a.RemoveAt(label); }
         a[0] = "serve";
         a[2] = remote;
         a[1] = "webdav";
@@ -155,8 +164,9 @@ sealed partial class PcDrive : IDisposable
     {
         string state = plan.CachePath(profile);
         RecoveryItem.CheckWorkPath(plan.Root, state);
-        Directory.CreateDirectory(state);
-        string Area(string name) => Directory.CreateDirectory(Receipts.Child(state, name)).FullName;
+        string Area(string name) => StreamReads ? Path.Combine(state, name) :
+            Directory.CreateDirectory(Receipts.Child(state, name)).FullName;
+        if (!StreamReads) Directory.CreateDirectory(state);
         var reads = Area("reads");
         var stage = Area("stage");
         var history = Area("history");
@@ -189,8 +199,10 @@ sealed partial class PcDrive : IDisposable
                 return null;
             }
         });
-        volume = new EditVolume(stage, history, new Receipts(state, profile.Id), List, Fetch, profile)
+        volume = new EditVolume(stage, history, StreamReads ? null : new Receipts(state, profile.Id), List, Fetch, profile, StreamReads)
         {
+            OpenRemote = StreamReads ? (name, token) => Read(token,
+                cancel => reader.OpenStream(name, remote, control, controlToken, cancel, expired => CancelReads(expired))) : null,
             CacheLimit = (long)profile.SizeGB << 30,
             ReportChanges = changes => notifications?.Enqueue(changes),
             ReportRename = (from, to) => notifications?.Renamed(from, to),
@@ -202,7 +214,7 @@ sealed partial class PcDrive : IDisposable
             FetchInSession = (name, size, token) => Read(token,
                 cancel => reader.FetchSmall(name, size, remote, control, controlToken, cancel))
         };
-        volume.CountExistingCopies(reads, Area("preview"));
+        if (!StreamReads) volume.CountExistingCopies(reads, Area("preview"));
         if (ResumeItems != null) volume.RestoreLocal(ResumeItems);
         try { volume.LoadRoot(); }
         // LoadRoot maps all listing failures to IOException. Preserve only
@@ -222,6 +234,7 @@ sealed partial class PcDrive : IDisposable
             SectorSize = 512, SectorsPerAllocationUnit = 8, FileInfoTimeout = 0,
             CasePreservedNames = true, FlushAndPurgeOnCleanup = true, FileSystemName = "DK-Drive"
         };
+        if (StreamReads && networkPrefix != null) candidate.Prefix = networkPrefix;
         notifications = new ChangeQueue(() => candidate.NotifyBegin(0), candidate.Notify, candidate.NotifyEnd);
         try
         {
@@ -519,11 +532,11 @@ sealed partial class PcDrive : IDisposable
         reader?.Dispose();
     }
 
-    internal sealed partial class EditVolume(string stage, string history, Receipts receipts, Func<string, Entry[]> list,
-        Func<string, long, CancellationToken, Downloaded?> fetch, Profile p) : DriveVolume(stage, "", history, receipts, list,
+    internal sealed partial class EditVolume(string stage, string history, Receipts? receipts, Func<string, Entry[]> list,
+        Func<string, long, CancellationToken, Downloaded?> fetch, Profile p, bool streamReads = false) : DriveVolume(stage, "", history, receipts, list,
             (name, size) => fetch(name, size, CancellationToken.None),
             _ => throw new IOException("PC 편집 연결에서 서버 폴더 생성은 지원하지 않습니다."),
-            () => { }, p.DirTime * 1000L, (long)p.SizeGB << 30)
+            () => { }, p.DirTime * 1000L, (long)p.SizeGB << 30, streamReads)
     {
         readonly DriveInfo disk = new(Path.GetPathRoot(stage)!);
         public required Action<Fsp.Interop.NotifyInfo[]> ReportChanges { get; init; }
@@ -881,6 +894,16 @@ sealed partial class PcDrive : IDisposable
         }
         public override int Read(object n, object d, IntPtr buf, ulong offset, uint len, out uint bytes)
         {
+            if (d is Reader.RemoteRead)
+            {
+                try { return base.Read(n, d, buf, offset, len, out bytes); }
+                catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException)
+                {
+                    RequestRefresh();
+                    bytes = 0;
+                    return STATUS_IO_DEVICE_ERROR;
+                }
+            }
             lock (gate) return base.Read(n, d, buf, offset, len, out bytes);
         }
         public override int Write(object n, object d, IntPtr buf, ulong offset, uint len, bool append, bool constrained, out uint bytes, out Info info)
@@ -1059,6 +1082,21 @@ sealed partial class PcDrive : IDisposable
             return 0;
         }
 
+        internal Func<string, CancellationToken, Reader.RemoteRead>? OpenRemote { get; init; }
+        protected override Reader.RemoteRead? OpenStream(string name)
+        {
+            if (OpenRemote == null) throw new IOException("Reader unavailable");
+            var token = ReadToken!();
+            Reader.RemoteRead? stream = null;
+            try
+            {
+                VerifyOutsideGate(() => stream = OpenRemote(name, token));
+                token.ThrowIfCancellationRequested();
+                return stream;
+            }
+            catch { stream?.Dispose(); throw; }
+        }
+
         readonly HashSet<string> preparing = new(StringComparer.OrdinalIgnoreCase);
         public override int Open(string raw, uint opts, uint access, out object? n, out object? d, out Info info, out string? normal)
         {
@@ -1118,7 +1156,7 @@ sealed partial class PcDrive : IDisposable
                     if (directories.Count == 0) nextWatch = ListingDeadline;
                     directories[normal] = directories.GetValueOrDefault(normal) + 1;
                 }
-                if (status == 0 && d is FileStream or byte[] or AttributesOnly) openFiles++;
+                if (status == 0 && d is FileStream or byte[] or AttributesOnly or Reader.RemoteRead) openFiles++;
                 if (status == 0 && d is FileStream { CanWrite: true } stream) active.Add(stream);
                 if (Publish != null && status == 0 && d is FileStream { CanWrite: true } writerFile)
                 {
@@ -1154,10 +1192,11 @@ sealed partial class PcDrive : IDisposable
         }
         public override void Close(object n, object d)
         {
+            if (d is Reader.RemoteRead stream) stream.Dispose();
             lock (gate)
             {
                 if (d is string path && --directories[path] == 0) directories.Remove(path);
-                if (d is FileStream or byte[] or AttributesOnly) openFiles--;
+                if (d is FileStream or byte[] or AttributesOnly or Reader.RemoteRead) openFiles--;
                 if (d is FileStream file) active.Remove(file);
                 base.Close(n, d);
                 if (Publish != null && d is FileStream) Closed(n, d);

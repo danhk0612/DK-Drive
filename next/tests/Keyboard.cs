@@ -70,7 +70,7 @@ public class Keyboard
         var originalTimeout = timeout.Value;
         timeout.Value = 44;
         Access(add).SelectedItem = "읽기 전용";
-        Assert.Equal(0, Number("폴더 정보 유지 (초)").Value);
+        Assert.Equal(5, Number("폴더 정보 유지 (초)").Value);
         Assert.Equal(1, Number("파일당 요청 (개)").Value);
         Assert.Equal(44, timeout.Value);
         Access(add).SelectedItem = "읽기·쓰기";

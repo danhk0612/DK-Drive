@@ -3,6 +3,8 @@ Host,1,BetaProductTests.DirectReadPresetsKeepOnlyTransportWarm
 Host,1,BetaProductTests.ExistingReadOnlyStaysReadOnly
 Host,1,BetaProductTests.ExplicitConnectionOnly
 Host,1,BetaProductTests.ProductExcludesTrialHooks
+Host,1,BetaProductTests.RemoteHandleReusesSequentialResponseAndChecksRanges
+Host,1,BetaProductTests.StreamingPresetKeepsCustomZeroAndRecoveryDirect
 Host,1,BetaProductTests.RejectUnverifiedToolAndReleaseLock
 UI,4,Dpi.LogicalWorkArea
 UI,2,Dpi.OffscreenDriveSearch
@@ -100,6 +102,8 @@ Host,1,MountTests.WebDav
 Host,4,MountTests.WorkComparisonDoesNotTrustUnreadableHistory
 Host,2,MountTests.WorkComparisonTracksVerifiedPathAcrossRestart
 Host,1,NewRequestTests.BatchSeparatesSessionsAndExpiresAtFileLimit
+Host,1,NewRequestTests.ConcurrentScratchChecksRequireEveryAbsence
+Host,1,NewRequestTests.UploadListingChecksBothNames
 Host,10,NewRequestTests.FinishRequiresCurrentProof
 Host,2,NewRequestTests.NewUploadRetainsSelectedVersion
 Host,12,NewRequestTests.RestartNeverReplays

@@ -5,6 +5,59 @@ using Xunit;
 public class BetaProductTests
 {
     [Fact]
+    public void StreamingPresetKeepsCustomZeroAndRecoveryDirect()
+    {
+        var p = new Profile { Usage = "일반 NAS", PresetVersion = 1, Cache = "writes", DirTime = 0,
+            WriteBack = 2, BufferMB = 4, SftpRequests = 1, Transfers = 4, Timeout = 30 };
+        Assert.True(Performance.StreamReadOnly(p, false));
+        Assert.False(Performance.StreamReadOnly(p with { PresetVersion = 2 }, false));
+        Assert.False(Performance.StreamReadOnly(p with { BufferMB = 8 }, false));
+        var current = p with { PresetVersion = 2, DirTime = 5 };
+        Assert.True(Performance.StreamReadOnly(current, false));
+        Assert.False(Performance.StreamReadOnly(current, true));
+        Assert.False(Performance.StreamReadOnly(current with { PcEditing = true }, false));
+        Assert.False(Performance.StreamReadOnly(current with { Protocol = "WebDAV" }, false));
+        Assert.False(Performance.StreamReadOnly(current with { Folder = "/[test]" }, false));
+    }
+
+    [Fact]
+    public void RemoteHandleReusesSequentialResponseAndChecksRanges()
+    {
+        var stamp = DateTimeOffset.UnixEpoch;
+        var requests = new List<long>();
+        long skew = 0;
+        HttpResponseMessage Open(long start)
+        {
+            requests.Add(start);
+            var reply = new HttpResponseMessage(start == 0 ? System.Net.HttpStatusCode.OK :
+                System.Net.HttpStatusCode.PartialContent)
+                { Content = new ByteArrayContent(new byte[] { 1, 2, 3, 4 }, (int)start, 4 - (int)start) };
+            reply.Content.Headers.LastModified = stamp;
+            if (start > 0) reply.Content.Headers.ContentRange = new(start + skew, 3, 4);
+            return reply;
+        }
+        using var file = new Reader.RemoteRead(Open, default);
+        byte[] target = new byte[4];
+        Assert.Equal(2, file.Read(0, target, 2));
+        Assert.Equal(2, file.Read(2, target, 4));
+        Assert.Equal(3, target[0]);
+        Assert.Equal(0, file.Read(4, target, 1));
+        Assert.Single(requests);
+        Assert.Equal(1, file.Read(1, target, 1));
+        Assert.Equal(2, target[0]);
+        Assert.Equal(new long[] { 0, 1 }, requests);
+        stamp = stamp.AddSeconds(1);
+        Assert.Throws<Reader.RevisionChanged>(() => file.Read(0, target, 1));
+        using var invalid = new Reader.RemoteRead(Open, default);
+        skew = 1;
+        Assert.Throws<Reader.RevisionChanged>(() => invalid.Read(1, target, 1));
+        using var stop = new CancellationTokenSource();
+        using var paused = new Reader.RemoteRead(Open, stop.Token);
+        stop.Cancel();
+        Assert.ThrowsAny<OperationCanceledException>(() => paused.Read(0, target, 1));
+    }
+
+    [Fact]
     public void ExistingReadOnlyStaysReadOnly()
     {
         var profile = JsonSerializer.Deserialize<Profile>(JsonSerializer.Serialize(new

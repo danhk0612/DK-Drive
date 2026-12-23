@@ -126,23 +126,37 @@ internal static class NewFileObservation
             Bits(a.OthersCanRead, a.OthersCanWrite, a.OthersCanExecute));
     }
 
+    // Some servers hide dot files from listings. Keep independent path probes, but
+    // pipeline the four reads and drain every response before reusing the session.
+    internal static async Task<bool> ScratchAbsent(string prefix, Func<string, CancellationToken, Task<bool>> exists,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        async Task<bool> Probe(string suffix) => await exists(prefix + suffix, token).ConfigureAwait(false);
+        var found = await Task.WhenAll(Probe(".upload"), Probe(".original"), Probe(".a"), Probe(".b"))
+            .ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        return !Array.Exists(found, present => present);
+    }
+
     internal static SftpCreate.Confirmation Observe(SftpClient reader, NewFileRequest.Entry entry,
         NewFileRequest.Permissions access, CancellationToken token = default)
     {
         var path = entry.Target;
         var prefix = path[..(path.LastIndexOf('/') + 1)] + ".dk-" + entry.Id.ToString("N");
-        bool Exists(string name)
-        {
-            token.ThrowIfCancellationRequested();
-            return reader.Exists(name);
-        }
         var name = SftpCreate.NameState.Unverified;
         bool Intact()
         {
             name = SftpCreate.InspectName(reader, path, token);
-            return name == SftpCreate.NameState.Exact && Exists(path) &&
-                !Exists(prefix + ".upload") && !Exists(prefix + ".original") &&
-                !Exists(prefix + ".a") && !Exists(prefix + ".b");
+            token.ThrowIfCancellationRequested();
+            if (name != SftpCreate.NameState.Exact || !reader.Exists(path)) return false;
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(reader.OperationTimeout);
+            try { return ScratchAbsent(prefix, reader.ExistsAsync, deadline.Token).GetAwaiter().GetResult(); }
+            catch (OperationCanceledException e) when (!token.IsCancellationRequested && deadline.IsCancellationRequested)
+            {
+                throw new TimeoutException("서버의 임시 파일 확인 시간이 초과되었습니다.", e);
+            }
         }
         var result = SftpCreate.ConfirmNew(Intact,
             () =>

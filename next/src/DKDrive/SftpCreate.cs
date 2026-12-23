@@ -51,14 +51,17 @@ internal static class SftpCreate
     internal enum NameState { Unverified, Missing, Exact, Conflict }
 
     internal static NameState InspectNames(IEnumerable<string> names, string leaf,
-        CancellationToken cancellation = default)
+        CancellationToken cancellation = default, string? missingLeaf = null)
     {
         cancellation.ThrowIfCancellationRequested();
         bool found = false;
         foreach (var name in names)
         {
             cancellation.ThrowIfCancellationRequested();
-            if (!string.Equals(name.TrimEnd(' ', '.'), leaf, StringComparison.OrdinalIgnoreCase)) continue;
+            string windowsName = name.TrimEnd(' ', '.');
+            if (missingLeaf != null && string.Equals(windowsName, missingLeaf, StringComparison.OrdinalIgnoreCase))
+                return NameState.Conflict;
+            if (!string.Equals(windowsName, leaf, StringComparison.OrdinalIgnoreCase)) continue;
             if (found || name != leaf) return NameState.Conflict;
             found = true;
         }
@@ -74,7 +77,8 @@ internal static class SftpCreate
         CancellationToken cancellation = default) =>
         InspectName(client, target, cancellation) == (present ? NameState.Exact : NameState.Missing);
 
-    internal static NameState InspectName(SftpClient client, string target, CancellationToken cancellation)
+    internal static NameState InspectName(SftpClient client, string target, CancellationToken cancellation,
+        string? missingSibling = null)
     {
         cancellation.ThrowIfCancellationRequested();
         if (!target.StartsWith('/') || !ValidFolder(target)) return NameState.Unverified;
@@ -82,6 +86,14 @@ internal static class SftpCreate
         string parent = slash == 0 ? "/" : target[..slash];
         string leaf = target[(slash + 1)..];
         if (!ValidName(leaf)) return NameState.Unverified;
+        string? missingLeaf = null;
+        if (missingSibling != null)
+        {
+            if (missingSibling.LastIndexOf('/') != slash ||
+                !missingSibling.StartsWith(target[..(slash + 1)], StringComparison.Ordinal)) return NameState.Unverified;
+            missingLeaf = missingSibling[(slash + 1)..];
+            if (!ValidName(missingLeaf)) return NameState.Unverified;
+        }
         bool PlainDirectory(string path)
         {
             cancellation.ThrowIfCancellationRequested();
@@ -91,7 +103,7 @@ internal static class SftpCreate
         var state = NameState.Unverified;
         bool stable = CheckDirectory(parent, PlainDirectory, () =>
         {
-            state = InspectNames(client.ListDirectory(parent).Select(file => file.Name), leaf, cancellation);
+            state = InspectNames(client.ListDirectory(parent).Select(file => file.Name), leaf, cancellation, missingLeaf);
             return true;
         });
         return stable ? state : NameState.Unverified;

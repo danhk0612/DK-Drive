@@ -659,6 +659,10 @@ sealed record MountPlan(string Exe, string Root, string KnownHosts)
     public ProcessStartInfo Build(Profile p, string obscured, bool readTrial = true, string? algorithms = null)
     {
         ValidateEndpoint(p);
+        // Keep the five-second listing cache in WinFsp only. Direct fallback
+        // (including folders with brackets) also needs fresh rclone lengths.
+        if (p.LocalReadOnly && p.Protocol == "SFTP" && p.Usage == "일반 NAS" &&
+            p.Cache == "writes" && p.DirTime == 5) p = p with { DirTime = 0 };
         string path = RemotePath(p);
         bool sftp = p.Protocol == "SFTP";
         var cmd = Command("mount", path, p.Drive, "--cache-dir", readTrial || p.ReadOnly ? Path.Combine(Root, "read-cache", p.Id.ToString("N"), Path.GetFileName(CachePath(p))) : CachePath(p),

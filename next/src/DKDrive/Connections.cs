@@ -734,6 +734,7 @@ sealed partial class MainWindow
                 connection = p with { Name = "", ReadOnly = true };
             }
             else if (recoveryHold) connection = MountPlan.RecoveryView(p);
+            bool streamReads = Performance.StreamReadOnly(p, recoveryHold);
             var cmd = await plan.Prepare(connection, secret);
             MountPlan.KeepReadSession(cmd, connection, recoveryHold);
             var session = new Mount();
@@ -741,6 +742,7 @@ sealed partial class MainWindow
             {
                 if (editPc) await session.StartPc(plan, p, cmd, secret, resume,
                     explorerWrites: p.AllowExplorerWrites(explorerWrites, automatic, checkKey, recoveryHold || resume != null));
+                else if (streamReads) await session.StartPc(plan, p with { DirTime = 5 }, cmd, secret, streamReads: true);
                 else await session.Start(cmd, p.Drive);
             }
             catch

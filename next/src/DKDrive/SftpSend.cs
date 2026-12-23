@@ -96,7 +96,11 @@ internal static class SftpSend
                 }
             }
             using var prepared = PrepareUpload(out var access);
-            bool UploadIntact() => SftpEditBase.Matches(writer, upload, entry.Digest, access, token);
+            // For new files the post-hash upload listing also checks destination aliases.
+            // Keep the direct existence probe and the fresh listing immediately before rename.
+            bool UploadIntact() => SftpEditBase.Matches(writer, upload, entry.Digest, access, token,
+                missingSibling: replace ? null : target);
+            bool DestinationFree() => replace ? Available() : !writer.Exists(target);
             void Rename(string from, string to)
             {
                 // After moving the original, complete the guarded publication even if
@@ -107,7 +111,7 @@ internal static class SftpSend
                 if (from == target) token = CancellationToken.None;
             }
             if (!SftpReplacement.TryPublishNames(target, upload, prefix + ".original", replace, writer.Exists,
-                OriginalIntact, UploadIntact, Rename, null, null, Available)) return false;
+                OriginalIntact, UploadIntact, Rename, null, null, DestinationFree)) return false;
             var selected = new NewFileRequest.Result(destination, entry.Id, SftpCreate.Confirmation.Unverified)
                 { Replacement = replace };
             var result = store.Query(selected, secret, token, batch?.Reader);

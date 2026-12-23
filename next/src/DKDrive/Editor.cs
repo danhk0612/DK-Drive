@@ -418,7 +418,7 @@ sealed class Editor : Window
             usage.SelectedItem = manual ? "사용자 지정" : basis;
             bool full = cache.SelectedIndex == 0;
             bool stale = full || dir.Value > 0;
-            stale &= !pc;
+            stale &= !pc && (manual || !Sftp() || basis != "일반 NAS");
             summary.ForeColor = stale ? Color.SandyBrown : Gray(210);
             summary.Text = full ? "변경 전후 내용이 섞일 수 있습니다."
                 : stale ? "변경 시 새로 고침 후 다시 여세요."

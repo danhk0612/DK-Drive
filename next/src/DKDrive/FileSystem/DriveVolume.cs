@@ -1087,6 +1087,14 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
     public override int GetSecurity(object n, object d, ref byte[] data) { data = sd; return 0; }
     public override int Open(string raw, uint options, uint access, out object n, out object d, out Info info, out string normalized)
     {
+        const FileSystemRights mutation = FileSystemRights.Write | FileSystemRights.Delete |
+            FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+        if (readOnly && (access & (uint)mutation) != 0)
+        {
+            n = d = normalized = null;
+            info = default;
+            return STATUS_ACCESS_DENIED;
+        }
         int status = OpenFile(raw, access, out n, out d, out info, true);
         // Use the spelling from the listing for change notifications too.
         // Otherwise WinFsp may report an upper-case alias to folder indexers.
@@ -1132,6 +1140,8 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
         };
     }
 
+    protected virtual Reader.RemoteRead OpenStream(string name) => null;
+
     int OpenFile(string raw, uint access, out object n, out object d, out Info info, bool retryLength)
     {
         n = d = null;
@@ -1156,6 +1166,30 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
             }
             bool write = (access & 6) != 0;
             if (readOnly && write) return STATUS_ACCESS_DENIED;
+            if (readOnly)
+            {
+                try
+                {
+                    long openedAt = generationId;
+                    if (OpenStream(name) is { } stream)
+                    {
+                        if (!node.Linked || node.Name != name || !ReadCurrent(openedAt) || Offline)
+                        {
+                            stream.Dispose();
+                            return retryLength ? OpenFile(raw, access, out n, out d, out info, false) : STATUS_IO_DEVICE_ERROR;
+                        }
+                        if (stream.Length != entries[name].Size || stream.LastWrite != 0 &&
+                            stream.LastWrite != entries[name].LastWrite) RequestRefresh();
+                        d = stream;
+                        return GetFileInfo(n, d, out info);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or OperationCanceledException or HttpRequestException)
+                {
+                    RequestRefresh();
+                    return STATUS_IO_DEVICE_ERROR;
+                }
+            }
             if (!write && !Offline && !local.Contains(name) && small.TryGetValue(name, out var hit))
             {
                 MemoryHits++;
@@ -1507,6 +1541,11 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
         var node = (Node)n;
         info = Describe(node.Directory, d switch { AttributesOnly a => a.Size, byte[] data => data.Length, FileStream f => f.Length, _ => 0 });
         info.LastWriteTime = node.LastWrite;
+        if (d is Reader.RemoteRead stream)
+        {
+            info = Describe(false, stream.Length);
+            info.LastWriteTime = stream.LastWrite;
+        }
         if (node.Linked && node.Dirty) Staged();
         if (node.Linked && node.Dirty && d is FileStream { CanWrite: true } &&
             (entries[node.Name].Size != (long)info.FileSize || entries[node.Name].LastWrite != node.LastWrite))
@@ -1520,7 +1559,7 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
     // operation. A failed copy must prevent mutation of the staged file.
     // The trial has one synchronous writer. Count both legacy flat backups and
     // per-file history once, including unfinished copies. Never prune on failure.
-    long used = HistoryBytes(new DirectoryInfo(history));
+    long used = readOnly ? 0 : HistoryBytes(new DirectoryInfo(history));
     protected static long Charge(long size) => checked((Math.Max(1, size) + 4095) / 4096 * 4096);
     static long HistoryBytes(DirectoryInfo folder)
     {
@@ -1699,7 +1738,9 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
         try
         {
             // The rented array may exceed the caller's native buffer.
-            int count = RandomAccess.Read(((FileStream)d).SafeFileHandle, buffer.AsSpan(0, length), checked((long)offset));
+            int count = d is Reader.RemoteRead stream
+                ? stream.Read(checked((long)offset), buffer, length)
+                : RandomAccess.Read(((FileStream)d).SafeFileHandle, buffer.AsSpan(0, length), checked((long)offset));
             bytes = (uint)count;
             Marshal.Copy(buffer, 0, buf, count);
             return count == 0 ? STATUS_END_OF_FILE : 0;
