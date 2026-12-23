@@ -37,19 +37,31 @@ public class BetaProductTests
         Assert.False(dav.AllowExplorerWrites(true, false, false, false));
         Assert.True(MainWindow.Priority("탐색기 반영 확인 필요 · 자동 전송 중지 · PC 사본 확인")
             > MainWindow.Priority("복구 확인 필요 · 1개 전송 보류"));
+        var preset = explorer with { Usage = "일반 NAS", PresetVersion = 1, Cache = "writes",
+            DirTime = 0, WriteBack = 2, BufferMB = 4, SftpRequests = 1, Transfers = 4, Timeout = 30 };
+        var tuned = Performance.UpgradeOverlayPreset(preset);
+        Assert.Equal(preset with { PresetVersion = 2, DirTime = 5, SftpRequests = 4 }, tuned);
+        foreach (var unchanged in new[] { preset with { DirTime = 7 }, preset with { PresetVersion = 2 },
+            preset with { ReadOnly = true, PcEditing = false }, preset with { Protocol = "WebDAV" },
+            preset with { BufferMB = 19 }, preset with { Usage = "사용자 지정" } })
+            Assert.Same(unchanged, Performance.UpgradeOverlayPreset(unchanged));
+        Assert.False(MainWindow.BlockAction(busy: true, online: true, reading: true, disconnectQueued: false));
+        Assert.True(MainWindow.BlockAction(busy: true, online: false, reading: true, disconnectQueued: false));
+        Assert.True(MainWindow.BlockAction(busy: true, online: true, reading: false, disconnectQueued: false));
+        Assert.True(MainWindow.BlockAction(busy: false, online: true, reading: false, disconnectQueued: true));
     }
 
     [Fact]
     public void ProductExcludesTrialHooks()
     {
         Assert.Equal("DK-Drive-Next", MainWindow.StartupValue);
-        Assert.Equal("DK-Drive v1.0.0", MainWindow.AppTitle);
+        Assert.Equal("DK-Drive v1.1.0", MainWindow.AppTitle);
         Assert.Equal(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "DK-Drive", "Next"), ProfileStore.Home);
         var assembly = typeof(Profile).Assembly;
         var version = System.Diagnostics.FileVersionInfo.GetVersionInfo(assembly.Location);
-        Assert.Equal("1.0.0.0", version.FileVersion);
-        Assert.Equal("1.0.0", version.ProductVersion?.Split('+')[0]);
+        Assert.Equal("1.1.0.0", version.FileVersion);
+        Assert.Equal("1.1.0", version.ProductVersion?.Split('+')[0]);
         Assert.Null(assembly.GetType("TrialDrive"));
         Assert.Null(assembly.GetType("Receipts", true)!.GetField("BeforeCommit"));
         Assert.Null(typeof(MountPlan).GetMethod("PrepareLocalStage",

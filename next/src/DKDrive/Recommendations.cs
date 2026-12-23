@@ -6,6 +6,26 @@ record Performance(bool Network, string Cache, int SizeGB, int Hours, int WriteB
     public static Performance From(Profile p) => new(p.Network, p.Cache, p.SizeGB, p.Hours, p.WriteBack,
         p.DirTime, p.BufferMB, p.Transfers, p.Bandwidth, p.Timeout, p.Protocol == "SFTP" ? p.SftpRequests : 0);
 
+    // Only the PC overlay checks the complete download before serving bytes.
+    // A direct rclone read must not inherit its non-zero listing lifetime.
+    public static Performance Recommended(string protocol, string usage, bool overlay)
+    {
+        var preset = For(protocol, usage);
+        if (!overlay || protocol != "SFTP" || preset.DirTime != 0) return preset;
+        return preset with { DirTime = 5, SftpRequests = usage == "일반 NAS" ? 4 : preset.SftpRequests };
+    }
+
+    public static Profile UpgradeOverlayPreset(Profile p)
+    {
+        // Only migrate an exact 1.0 preset. In particular a user who explicitly
+        // chooses zero in 1.1 must be able to keep doing so after a restart.
+        if (p.LocalReadOnly || p.PresetVersion != 1 ||
+            p.Usage is not ("일반 NAS" or "외부망" or "개발 작업") || From(p) != For(p.Protocol, p.Usage))
+            return p;
+        var next = Recommended(p.Protocol, p.Usage, true);
+        return p with { DirTime = next.DirTime, SftpRequests = next.SftpRequests, PresetVersion = 2 };
+    }
+
     public static Performance For(string protocol, string usage)
     {
         bool dav = protocol == "WebDAV";
