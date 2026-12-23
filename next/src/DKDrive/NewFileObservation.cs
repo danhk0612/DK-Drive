@@ -161,7 +161,7 @@ internal static class NewFileObservation
         var name = SftpCreate.NameState.Unverified;
         bool Intact()
         {
-            name = SftpCreate.InspectName(reader, path, token);
+            name = SftpCreate.InspectName(reader, path, token, pipelineRecheck: true);
             token.ThrowIfCancellationRequested();
             return name == SftpCreate.NameState.Exact && CheckPaths(reader, prefix, path, token);
         }

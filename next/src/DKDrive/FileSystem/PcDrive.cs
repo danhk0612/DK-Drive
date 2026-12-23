@@ -214,6 +214,7 @@ sealed partial class PcDrive : IDisposable
             Publish = Writes == null ? null : Writes.Publish,
             Retention = Writes?.Retention,
             PrepareMove = Writes == null ? null : Writes.Prepare,
+            ChangeFolder = Writes == null ? null : Writes.Folder,
             FetchInSession = (name, size, token) => Read(token,
                 cancel => reader.FetchSmall(name, size, remote, control, controlToken, cancel))
         };
@@ -1178,6 +1179,8 @@ sealed partial class PcDrive : IDisposable
                     if (directories.Count == 0) nextWatch = ListingDeadline;
                     directories[normal] = directories.GetValueOrDefault(normal) + 1;
                 }
+                if (status == 0 && ChangeFolder != null)
+                    folderHandles[n!] = (normal![1..], folderHandles.GetValueOrDefault(n!).Count + 1);
                 if (status == 0 && d is FileStream or byte[] or AttributesOnly or Reader.RemoteRead) openFiles++;
                 if (status == 0 && d is FileStream { CanWrite: true } stream) active.Add(stream);
                 if (Publish != null && status == 0 && d is FileStream { CanWrite: true } writerFile)
@@ -1195,9 +1198,16 @@ sealed partial class PcDrive : IDisposable
             lock (gate)
             {
                 if (stopping || quitPending || BusyPath(raw) || (Publish != null && SftpCreate.Reserved(raw)) ||
-                    (opts & (FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE)) != 0 ||
-                    (access & 6) == 0)
+                    (opts & FILE_DELETE_ON_CLOSE) != 0 ||
+                    ((opts & FILE_DIRECTORY_FILE) == 0 && (access & 6) == 0))
                 { n = d = normal = null; info = default; return STATUS_ACCESS_DENIED; }
+                if ((opts & FILE_DIRECTORY_FILE) != 0)
+                {
+                    n = d = normal = null;
+                    info = default;
+                    int status = MutateFolder(null, null, raw);
+                    return status == 0 ? Open(raw, opts, access, out n, out d, out info, out normal) : status;
+                }
                 try { return base.Create(raw, opts, access, attrs, security, alloc, out n, out d, out info, out normal); }
                 finally { DrainReads(); }
             }
@@ -1209,7 +1219,11 @@ sealed partial class PcDrive : IDisposable
                 if ((flags & CleanupDelete) != 0) SuppressPartial(n);
                 try { base.Cleanup(n, d, raw, flags); }
                 finally { if (d is FileStream file) active.Remove(file); }
-                if (PrepareMove != null && (flags & CleanupDelete) != 0) CommitDelete(n);
+                if ((flags & CleanupDelete) != 0)
+                {
+                    if (IsFolder(n)) CommitFolderDelete(n);
+                    else if (PrepareMove != null) CommitDelete(n);
+                }
             }
         }
         public override void Close(object n, object d)
@@ -1217,6 +1231,11 @@ sealed partial class PcDrive : IDisposable
             if (d is Reader.RemoteRead stream) stream.Dispose();
             lock (gate)
             {
+                if (folderHandles.TryGetValue(n, out var held))
+                {
+                    if (held.Count > 1) folderHandles[n] = (held.Name, held.Count - 1);
+                    else { folderHandles.Remove(n); folderDeletes.Remove(n); }
+                }
                 if (d is string path && --directories[path] == 0) directories.Remove(path);
                 if (d is FileStream or byte[] or AttributesOnly or Reader.RemoteRead) openFiles--;
                 if (d is FileStream file) active.Remove(file);
@@ -1232,7 +1251,8 @@ sealed partial class PcDrive : IDisposable
                 // Open releases gate while fetching the writer's initial bytes.
                 // Do not replace its path before it joins the node's Writers.
                 if (preparing.Contains(from) || preparing.Contains(to)) return STATUS_SHARING_VIOLATION;
-                int status = PrepareMove == null ? base.Rename(n, d, from, to, replace)
+                int status = IsFolder(n) ? MutateFolder(n, from, to)
+                    : PrepareMove == null ? base.Rename(n, d, from, to, replace)
                     : MoveServer(n, from, to, replace);
                 if (status == 0)
                 {

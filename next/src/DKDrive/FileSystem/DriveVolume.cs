@@ -624,6 +624,30 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
         return digest == null ? null : node.Name;
     }
 
+    protected virtual bool FolderOpen(object node) => false;
+    protected static bool IsFolder(object handle) => handle is Node { Directory: true };
+    protected string FolderSource(object handle, string raw) =>
+        handle is Node { Directory: true, Linked: true } node && node.Name.Length != 0 &&
+        StringComparer.OrdinalIgnoreCase.Equals(raw, @"\" + node.Name) &&
+        remote.Contains(node.Name) && nodes.GetValueOrDefault(node.Name) == node ? node.Name : null;
+
+    protected string FolderDestination(string raw) => Resolve(raw);
+    protected bool FolderEmpty(string name) => LoadDirectory(name) && !Offline &&
+        (!childrenByFolder.TryGetValue(name, out var children) || children.Count == 0);
+
+    protected bool PendingBelow(string name) => local.Any(path =>
+        path.Equals(name, StringComparison.OrdinalIgnoreCase) ||
+        path.StartsWith(name + "\\", StringComparison.OrdinalIgnoreCase));
+
+    protected void ForgetFolder(string name)
+    {
+        CheckOrigins(name, []);
+        ForgetDescendants(name);
+        remote.Remove(name);
+        RemovedDescendant(name);
+        Published(name);
+    }
+
     protected bool Occupied(string name) => entries.ContainsKey(name) || local.Contains(name);
 
     protected void Published(string name)
@@ -922,6 +946,10 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
                 // descendants would otherwise be unreachable after reconnection.
                 // Case-only replacement can point at a different SFTP subtree.
                 if (!folders.Contains(old) || batch[old].Name != old) ForgetDescendants(old);
+                // A zero-duration listing may refresh between Open and Rename or
+                // CanDelete. Keep only handles to an unchanged directory entry.
+                else if (nodes.TryGetValue(old, out var held) && held.Directory &&
+                    entries[old] == batch[old] && FolderOpen(held)) continue;
                 ForgetEntry(old);
             }
         }

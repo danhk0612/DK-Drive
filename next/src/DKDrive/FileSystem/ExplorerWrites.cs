@@ -7,6 +7,9 @@ internal sealed class ExplorerWrites(MountPlan plan, Profile profile, string sec
     internal bool Publish(string name, byte[] digest, CancellationToken token, NewFileObservation.Batch batch) =>
         ExplorerSave.Publish(plan, profile, secret, pin, name, digest, Retention, token, batch);
 
+    internal bool Folder(string? from, string? to, CancellationToken token) =>
+        SftpFolderActions.Apply(plan, profile, secret, pin, from, to, token);
+
     internal Func<bool> Prepare(string source, string? destination, string digest, CancellationToken token)
     {
         var store = new SftpFileActions(plan, profile);
@@ -82,7 +85,8 @@ sealed partial class PcDrive
             retentionDeferred ? "탐색기 · 전송 완료 사본 정리 보류" + retentionUsage :
             "탐색기 서버 반영 모드" + retentionUsage;
 
-        bool BusyPath(string raw) => busyPaths.Count != 0 && busyPaths.Contains(raw.TrimStart('\\'));
+        bool BusyPath(string raw) => busyPaths.Count != 0 && (busyPaths.Contains(raw.TrimStart('\\')) ||
+            Inside(raw, changingFrom) || Inside(raw, changingTo));
         void FailedWrite(object node, object descriptor)
         {
             if (Publish == null || descriptor is not FileStream writer || !writers.ContainsKey(writer)) return;
@@ -332,6 +336,7 @@ sealed partial class PcDrive
         {
             lock (gate)
             {
+                if (IsFolder(n)) return PrepareFolderDelete(n, raw);
                 SuppressPartial(n);
                 if (PrepareMove == null || !Available(raw) ||
                     ServerSource(n, raw, out var digest) is not { } name) return STATUS_ACCESS_DENIED;

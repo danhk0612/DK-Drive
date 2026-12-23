@@ -46,6 +46,42 @@ public class NewRequestTests
     }
 
     [Fact]
+    public async Task ParentRecheckIsBoundedAndDrainedAfterListing()
+    {
+        var sequence = new List<string>();
+        Assert.False(SftpCreate.CheckDirectory("/a/b", path => { sequence.Add(path); return true; },
+            () => { sequence.Add("list"); return true; },
+            paths => { sequence.AddRange(paths); return false; }));
+        Assert.Equal(new[] { "/a", "/a/b", "list", "/a", "/a/b" }, sequence);
+        Assert.False(SftpCreate.CheckDirectory("/a/b", path => path != "/a",
+            () => throw new IOException(), _ => throw new IOException()));
+
+        string[] parents = ["/a", "/a/b", "/a/b/c", "/a/b/c/d", "/a/b/c/d/e"];
+        var pending = new Dictionary<string, TaskCompletionSource<bool>>();
+        var check = SftpCreate.RecheckParents(parents, (path, _) =>
+        {
+            var reply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            pending.Add(path, reply);
+            return reply.Task;
+        }, default);
+        Assert.Equal(4, pending.Count);
+        foreach (var path in parents.Take(3)) pending[path].SetResult(path != "/a/b");
+        Assert.False(check.IsCompleted);
+        pending[parents[3]].SetResult(true);
+        Assert.False(await check);
+        Assert.Equal(4, pending.Count);
+        Assert.True(await SftpCreate.RecheckParents(parents, (_, _) => Task.FromResult(true), default));
+        var last = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failed = SftpCreate.RecheckParents(parents,
+            (path, _) => path == "/a" ? throw new IOException() : last.Task, default);
+        Assert.False(failed.IsCompleted);
+        last.SetResult(true);
+        await Assert.ThrowsAsync<IOException>(() => failed);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            SftpCreate.RecheckParents(parents, (_, _) => throw new IOException(), new CancellationToken(true)));
+    }
+
+    [Fact]
     public void UploadListingChecksBothNames()
     {
         static SftpCreate.NameState Check(params string[] names) =>
