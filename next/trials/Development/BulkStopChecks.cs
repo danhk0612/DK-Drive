@@ -10,7 +10,7 @@ internal static class BulkStopChecks
 
     internal static void Run()
     {
-        foreach (var mode in new[] { "seal", "queue", "order", "delete", "delete-after-cleanup", "delete-during-seal", "delete-refused", "late-delete" })
+        foreach (var mode in new[] { "seal", "queue", "order", "unsupported", "delete", "delete-after-cleanup", "delete-during-seal", "delete-refused", "late-delete" })
         {
             var root = Directory.CreateTempSubdirectory("dk-bulk-");
             try { Verify(root.FullName, mode); }
@@ -46,11 +46,13 @@ internal static class BulkStopChecks
             Publish = (name, digest, token) =>
             {
                 sent.Add(name);
-                if (sent.Count == 1 && mode is "queue" or "order" or "late-delete")
+                if (sent.Count == 1 && mode is "queue" or "order" or "late-delete" or "unsupported")
                 {
                     using var registration = token.Register(cancelled.Set);
                     Stall();
                     token.ThrowIfCancellationRequested();
+                    if (mode == "unsupported")
+                        throw new SftpCreate.Rejected("missing permissions") { StopAutomaticWrites = true };
                 }
                 return false;
             }
@@ -118,7 +120,7 @@ internal static class BulkStopChecks
             var pending = PendingCache.ForReview(plan.WriteRoot(p), state);
             Check(pending.Count == 3 && pending.Single(item => item.Complete).Name == "keep", "partial receipts");
         }
-        else if (mode is "order" or "queue")
+        else if (mode is "order" or "queue" or "unsupported")
         {
             int batch = mode == "queue" ? 256 : 32;
             fs.Cleanup(node, file, path, 0);
@@ -142,6 +144,8 @@ internal static class BulkStopChecks
             Idle();
             Check(sent.SequenceEqual(Enumerable.Range(0, mode == "order" ? batch : 1).Select(i => "part" + i)), "publication order");
             Check(PendingCache.CountPending(plan.WriteRoot(p)) == batch + (mode == "queue" ? 1 : 0), "lost PC edit");
+            if (mode == "unsupported")
+                Check(!fs.CanCancelWrites && fs.ExplorerStatus!.Contains("권한 확인 불가"), "missing stop reason");
         }
         else
         {

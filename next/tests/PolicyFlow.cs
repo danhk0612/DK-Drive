@@ -57,7 +57,8 @@ public class PolicyFlow
                                 {
                                     var info = All(dialog).OfType<Label>().Single(l => l.Text.Contains(hint));
                                     Assert.True(info.PreferredWidth <= info.Width);
-                                    var note = All(dialog).OfType<Label>().Single(l => l.Text.Contains("전송을 보류"));
+                                    var note = All(dialog).OfType<Label>().Single(l => l.Text.Contains("자동 연결·복구 재개 시 서버에 자동 전송하지 않습니다."));
+                                    Assert.Contains("파일 작업", note.Text);
                                     Assert.True(note.PreferredWidth <= note.Width && note.PreferredHeight <= note.Height);
                                     if (automatic && Environment.GetEnvironmentVariable("DK_CAPTURE_POLICY") is string dir)
                                     {

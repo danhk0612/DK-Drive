@@ -39,9 +39,11 @@ sealed partial class MainWindow
     const string FullWarning = "전체 캐시 · 변경 전후 내용이 섞일 수 있습니다.";
     const string FolderWarning = "파일 변경 시 새로 고침 후 다시 여세요.";
 
-    static int Priority(string message) => message switch
+    internal static int Priority(string message) => message switch
     {
         PcDrive.CloseWriter or PcDrive.PendingOperation => 7,
+        // An active drive's failed write must not be hidden by older recovery notices.
+        var m when m.StartsWith("탐색기 반영 확인 필요", StringComparison.Ordinal) => 7,
         PcDrive.CacheWarning or PcDrive.DiskWarning => 5,
         PcDrive.IdleStatus => 2,
         var m when m.Contains("복구") => 6,
@@ -898,10 +900,16 @@ sealed partial class MainWindow
         }
     }
 
+#if DK_DEVELOPMENT
+    internal const string StartupValue = "DK-Drive-Next-Development";
+#else
+    internal const string StartupValue = "DK-Drive-Next";
+#endif
+
     void Settings()
     {
         const string key = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        const string name = "DK-Drive-Next-Development";
+        const string name = StartupValue;
         using var dialog = new Window
         {
             Text = "설정",

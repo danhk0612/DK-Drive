@@ -130,20 +130,30 @@ public class Keyboard
                 CheckAlignment(Current(editor));
                 ((ComboBox)Current(editor)).SelectedIndex = 1;
                 Tabs(editor, "드라이브", "이름", "추천 설정", "프로그램 시작 시 자동 연결", "주소", "포트",
-                    "원격 경로", "계정", "개인키 파일", "찾아보기", "키 암호", "키 암호 저장", "고급 옵션 펼치기");
+                    "원격 경로", "계정", "개인키 파일", "찾아보기", "키 암호", "키 암호 저장", "SFTP 파일 작업");
+                var access = (ComboBox)Current(editor);
+                Assert.Equal("읽기 전용", access.Text);
+                Tabs(editor, "고급 옵션 펼치기");
                 Press(editor, Keys.Enter);
                 Expect(editor, "고급 옵션 접기");
-                Tabs(editor, "드라이브 형식", "캐시 모드", "캐시 (GiB)", "보존 시간 (시간)", "서버 반영 (초)",
-                    "폴더 정보 유지 (초)", "버퍼 (MiB)", "동시 전송 (개)", "대역폭 (MiB/s)", "연결 제한 (초)", "파일당 요청 (개)");
+                Tabs(editor, "드라이브 형식", "캐시 모드", "캐시 (GiB)", "보존 시간 (시간)",
+                    "폴더 정보 유지 (초)", "버퍼 (MiB)", "동시 전송 (개)", "대역폭 (MiB/s)", "연결 제한 (초)", "파일당 요청 (개)",
+                    "중복본 (GiB)", "중복본 보존 (일)");
                 var advanced = (Panel)editor.Controls.Find("Advanced", true).Single();
                 Assert.False(((Panel)advanced.Parent!).VerticalScroll.Visible);
                 Assert.False(advanced.HorizontalScroll.Visible);
+                var numbers = advanced.Controls.OfType<TableLayoutPanel>()
+                    .SelectMany(row => row.Controls.OfType<NumericUpDown>()).ToArray();
+                Assert.False(numbers.Single(n => n.AccessibleName == "서버 반영 (초)").Visible);
                 if (height == 580 && Environment.GetEnvironmentVariable("DK_CAPTURE_KEYS") is string path)
                 {
                     TestCapture.SaveNew(editor, path);
                 }
                 Tabs(editor, "저장 후 연결", "저장", "취소", "프로토콜");
                 ((ComboBox)Current(editor)).SelectedIndex = 1;
+                Assert.False(access.Visible);
+                Assert.False(numbers.Single(n => n.AccessibleName == "중복본 (GiB)").Visible);
+                Assert.False(numbers.Single(n => n.AccessibleName == "중복본 보존 (일)").Visible);
                 Tabs(editor, "전송 방식");
                 CheckAlignment(Current(editor));
                 Tabs(editor, "드라이브", "이름", "추천 설정", "프로그램 시작 시 자동 연결",
@@ -180,7 +190,7 @@ public class Keyboard
                 Application.DoEvents();
                 Expect(recovery, "복구 파일");
                 Tabs(recovery, "파일 위치", "위치 열기", "서버와 비교", "다른 이름으로 저장", "다시 확인",
-                    "읽기 전용 연결", "나중에 처리", "복구 파일");
+                    "읽기 전용 연결", "나중에 처리", "이전 사본", "복구 파일");
                 Press(recovery, Keys.Escape);
                 Assert.Equal(DialogResult.Cancel, recovery.DialogResult);
                 done.SetResult();

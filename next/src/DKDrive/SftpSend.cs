@@ -73,13 +73,15 @@ internal static class SftpSend
                 FileStream? proof = null;
                 try
                 {
-                    if (!CheckRename(writer, prefix, token))
-                        throw new SftpCreate.Rejected("이 서버에서 이름 선점을 보호할 수 없어 전송을 중단했습니다. 시험용 임시 파일이 남을 수 있습니다.");
+                    if (!CheckRename(writer, prefix, token, requireAccess: true))
+                        throw new SftpCreate.Rejected("이 서버에서 이름 선점을 보호할 수 없어 전송을 중단했습니다. 시험용 임시 파일이 남을 수 있습니다.")
+                            { StopAutomaticWrites = true };
                     token.ThrowIfCancellationRequested();
                     using var output = writer.Open(upload, FileMode.CreateNew, FileAccess.Write);
                     var permissions = NewFileObservation.ReadAccess(writer, upload);
                     if (permissions == null || (original != null && original.Access != permissions))
-                        throw new SftpCreate.Rejected("임시 파일 권한을 확인할 수 없거나 원본과 다릅니다. 빈 임시 파일이 남을 수 있습니다.");
+                        throw new SftpCreate.Rejected("임시 파일 권한을 확인할 수 없거나 원본과 다릅니다. 빈 임시 파일이 남을 수 있습니다.")
+                            { StopAutomaticWrites = permissions == null };
                     access = permissions;
                     proof = store.Prepare(entry, permissions);
                     snapshot.CopyToAsync(output, token).GetAwaiter().GetResult();
@@ -123,7 +125,8 @@ internal static class SftpSend
     static readonly Lock probeCleanup = new();
 
     // Require actual refusal of an occupied destination on this server, in this directory.
-    internal static bool CheckRename(SftpClient client, string scratch, CancellationToken token = default)
+    internal static bool CheckRename(SftpClient client, string scratch, CancellationToken token = default,
+        bool requireAccess = false)
     {
         var first = scratch + ".a";
         var second = scratch + ".b";
@@ -151,8 +154,14 @@ internal static class SftpSend
                 try
                 {
                     if (!Same(first, one) || !Same(second, two)) return false;
+                    // Check the server's attribute support before creating the real upload.
+                    // The upload itself must still pass the independent permission check.
+                    bool unsupported = requireAccess && NewFileObservation.ReadAccess(client, first) == null;
                     client.DeleteFile(first);
                     client.DeleteFile(second);
+                    if (unsupported)
+                        throw new SftpCreate.Rejected("서버가 파일 소유자·그룹·권한을 확인할 정보를 제공하지 않아 전송을 중단했습니다.")
+                            { StopAutomaticWrites = true };
                     return true;
                 }
                 catch (SftpException) { return false; }

@@ -68,9 +68,11 @@ sealed partial class PcDrive
         volatile string? retentionUsage;
         volatile bool review;
         volatile int pendingWrites;
+        volatile bool unsupportedServer;
         internal string? ExplorerStatus => Publish == null ? null :
             !CanCancelWrites ? pendingWrites > 0
                 ? $"탐색기 반영 확인 필요 · 중지 중 · 남은 경로 {pendingWrites}개"
+                : unsupportedServer ? "탐색기 반영 확인 필요 · 서버 이름 보호 또는 권한 확인 불가 · 자동 전송 중지 · PC 사본 확인"
                 : "탐색기 반영 확인 필요 · 자동 전송 중지 · PC 사본 확인" :
             pendingWrites > 0 ? $"탐색기 서버 반영 중 · 처리 경로 {pendingWrites}개" + (review ? " · 복구 확인 필요" : "") :
             review || Failed ? "탐색기 반영 확인 필요 · 복구 및 파일 작업 기록 확인" :
@@ -238,6 +240,12 @@ sealed partial class PcDrive
                         due |= ok;
                     }
                     finally { publishing.Release(); }
+                }
+                catch (SftpCreate.Rejected ex) when (ex.StopAutomaticWrites)
+                {
+                    // Avoid repeating a failed server capability probe for every queued file.
+                    unsupportedServer = true;
+                    CancelWrites();
                 }
                 catch (Exception) { /* Keep the PC edit or journal for explicit review. */ }
                 finally { lock (gate) FinishWork(entry, ok); }

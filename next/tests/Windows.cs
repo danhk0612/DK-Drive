@@ -400,7 +400,10 @@ public class WindowsTests
                     {
                         var prompt = Assert.Single(prompts);
                         Assert.Equal(name + " 설정 적용", prompt.Title);
-                        Assert.Equal("다음 값을 바꾸시겠습니까?\n\n" + expected.Changes(recommended), prompt.Message);
+                        var changes = expected.Changes(recommended);
+                        if (expected.WriteBack != recommended.WriteBack)
+                            changes += "\n\n서버 반영 대기 시간은 저장만 하며 현재 사용하지 않습니다.";
+                        Assert.Equal("다음 값을 바꾸시겠습니까?\n\n" + changes, prompt.Message);
                         Assert.Contains("폴더 정보 유지    47초 → ", prompt.Message);
                         Assert.Contains("연결 제한    13초 → ", prompt.Message);
                         Assert.Contains("동시 전송    3개 → ", prompt.Message);

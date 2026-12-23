@@ -257,7 +257,6 @@ sealed class RecoveryDialog : Window
             resume.SetBounds(478, 263, 144, 34);
             resume.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             proceed.EnabledChanged += (_, _) => resume.Enabled = proceed.Enabled && canResume;
-            Controls.Add(resume);
         }
         var copy = Btn("다른 이름으로 저장");
         CancellationTokenSource? lookup = null;
@@ -549,7 +548,6 @@ sealed class RecoveryDialog : Window
             history.SetBounds(504, 5, 118, 34);
             history.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             title.Width = 476;
-            Controls.Add(history);
             bool searching = false;
             void EnableHistory() => history.Enabled = !searching && list.Enabled &&
                 list.SelectedItem is RecoveryItem selected && selected.HasStagePath(plan, profile);
@@ -877,6 +875,9 @@ sealed class RecoveryDialog : Window
         result.Visible = allowComparison;
         compare.Visible = allowComparison && !emptyWork;
         Controls.AddRange([result, compare, note, serverCopy, footer]);
+        // Optional actions must not take initial focus from the recovery file list.
+        if (historyButton != null) Controls.Add(historyButton);
+        if (resume != null) Controls.Add(resume);
         if (!working && profile is { Protocol: "SFTP" })
         {
             bool CanSend(RecoveryItem item) => !profile.ReadOnly && allowComparison &&

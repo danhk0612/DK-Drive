@@ -8,7 +8,10 @@ namespace DKDrive;
 // Explicit create only. Never attach the write cache, replace a path or retry a mutation.
 internal static class SftpCreate
 {
-    internal sealed class Rejected(string message) : IOException(message);
+    internal sealed class Rejected(string message) : IOException(message)
+    {
+        internal bool StopAutomaticWrites { get; init; }
+    }
 
     static bool ValidText(string value)
     {

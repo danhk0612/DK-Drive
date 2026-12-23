@@ -35,11 +35,14 @@ public class BetaProductTests
         Assert.True(dav.LocalReadOnly);
         Assert.False(dav.WritesOnConnect);
         Assert.False(dav.AllowExplorerWrites(true, false, false, false));
+        Assert.True(MainWindow.Priority("탐색기 반영 확인 필요 · 자동 전송 중지 · PC 사본 확인")
+            > MainWindow.Priority("복구 확인 필요 · 1개 전송 보류"));
     }
 
     [Fact]
     public void ProductExcludesTrialHooks()
     {
+        Assert.Equal("DK-Drive-Next", MainWindow.StartupValue);
         var assembly = typeof(Profile).Assembly;
         Assert.Null(assembly.GetType("TrialDrive"));
         Assert.Null(assembly.GetType("Receipts", true)!.GetField("BeforeCommit"));

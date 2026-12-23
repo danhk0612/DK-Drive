@@ -414,10 +414,16 @@ public class Dpi(Xunit.Abstractions.ITestOutputHelper output)
                                 issues.Add($"{state} {label.Text} {label.PreferredWidth}x{label.PreferredHeight} in {label.Size}");
                     if (expanded)
                     {
+                        var rows = advanced.Controls.OfType<TableLayoutPanel>().ToArray();
+                        var retention = rows.Single(row => row.Controls.OfType<NumericUpDown>()
+                            .Any(n => n.AccessibleName == "중복본 보존 (일)"));
+                        Assert.Equal(protocol.Text == "SFTP", retention.Visible);
                         bool scroll = advanced.VerticalScroll.Visible;
-                        if (scroll != (height < 688)) issues.Add(state + " unexpected advanced scroll");
+                        // At 688 the extra key and retention rows together need vertical scrolling.
+                        bool needsScroll = height < 688 || height == 688 && mode == "key";
+                        if (scroll != needsScroll) issues.Add(state + " unexpected advanced scroll");
                         if (scroll) advanced.AutoScrollPosition = new Point(0, advanced.DisplayRectangle.Height);
-                        if (advanced.Controls.Cast<Control>().Max(c => c.Bottom) > advanced.ClientSize.Height)
+                        if (rows.Where(row => row.Visible).Max(row => row.Bottom) > advanced.ClientSize.Height)
                             issues.Add(state + " last row clipped");
                         advanced.AutoScrollPosition = Point.Empty;
                     }
