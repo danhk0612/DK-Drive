@@ -735,6 +735,16 @@ sealed record MountPlan(string Exe, string Root, string KnownHosts)
         if (obscured != "") Field(sftp && p.Key != "" ? "KEY_FILE_PASS" : "PASS", obscured);
     }
 
+    // Keep the transport warm without extending the lifetime of directory entries.
+    internal static void KeepReadSession(ProcessStartInfo cmd, Profile p, bool recoveryHold)
+    {
+        if (recoveryHold || !p.LocalReadOnly || p.Protocol != "SFTP" || string.IsNullOrEmpty(p.Name) ||
+            p.Usage is not ("개발 작업" or "외부망") || Performance.From(p) != Performance.For(p.Protocol, p.Usage))
+            return;
+        cmd.ArgumentList.Add("--sftp-idle-timeout");
+        cmd.ArgumentList.Add("120s");
+    }
+
     static void AddTransferOptions(ProcessStartInfo cmd, Profile p)
     {
         void Optional(string option, int value, string unit)

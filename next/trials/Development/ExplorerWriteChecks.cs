@@ -70,7 +70,7 @@ internal static class ExplorerWriteChecks
             File.WriteAllBytes(temp, files[name]);
             return new(temp, Convert.ToHexString(SHA256.HashData(files[name])));
         }
-        bool Save(string name, byte[] digest, CancellationToken token)
+        bool Save(string name, byte[] digest, CancellationToken token, NewFileObservation.Batch batch)
         {
             calls++;
             started.Set();

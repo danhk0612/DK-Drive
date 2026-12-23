@@ -1,4 +1,5 @@
 Group,Count,Method
+Host,1,BetaProductTests.DirectReadPresetsKeepOnlyTransportWarm
 Host,1,BetaProductTests.ExistingReadOnlyStaysReadOnly
 Host,1,BetaProductTests.ExplicitConnectionOnly
 Host,1,BetaProductTests.ProductExcludesTrialHooks
@@ -98,9 +99,11 @@ Host,6,MountTests.VolumeName
 Host,1,MountTests.WebDav
 Host,4,MountTests.WorkComparisonDoesNotTrustUnreadableHistory
 Host,2,MountTests.WorkComparisonTracksVerifiedPathAcrossRestart
+Host,1,NewRequestTests.BatchSeparatesSessionsAndExpiresAtFileLimit
 Host,10,NewRequestTests.FinishRequiresCurrentProof
 Host,2,NewRequestTests.NewUploadRetainsSelectedVersion
 Host,12,NewRequestTests.RestartNeverReplays
+Host,1,NewRequestTests.TransferScanKeepsEverySourceAndDestinationConflict
 Host,20,Options.AmbiguousCacheRequiresReview
 Host,8,Options.AmbiguousRecoveryPolicyRequiresChoice
 Host,1,Options.AutomaticHoldDoesNotReplaceFullRecoveryInspection

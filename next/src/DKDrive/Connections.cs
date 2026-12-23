@@ -735,6 +735,7 @@ sealed partial class MainWindow
             }
             else if (recoveryHold) connection = MountPlan.RecoveryView(p);
             var cmd = await plan.Prepare(connection, secret);
+            MountPlan.KeepReadSession(cmd, connection, recoveryHold);
             var session = new Mount();
             try
             {

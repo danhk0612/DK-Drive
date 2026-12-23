@@ -18,6 +18,31 @@ public class BetaProductTests
     }
 
     [Fact]
+    public void DirectReadPresetsKeepOnlyTransportWarm()
+    {
+        foreach (string usage in new[] { "개발 작업", "외부망" })
+        {
+            var options = Performance.For("SFTP", usage);
+            var profile = new Profile { Name = "read", Usage = usage, Cache = "writes", DirTime = 0,
+                Hours = options.Hours, WriteBack = options.WriteBack, BufferMB = options.BufferMB,
+                Transfers = options.Transfers, Timeout = options.Timeout, SftpRequests = options.SftpRequests };
+            string[] Args(Profile p, bool recovery = false)
+            {
+                var cmd = new System.Diagnostics.ProcessStartInfo();
+                MountPlan.KeepReadSession(cmd, p, recovery);
+                return cmd.ArgumentList.ToArray();
+            }
+            Assert.Equal(new[] { "--sftp-idle-timeout", "120s" }, Args(profile));
+            Assert.Empty(Args(profile, true));
+            Assert.Empty(Args(profile with { ReadOnly = false }));
+            Assert.Empty(Args(profile with { PcEditing = true }));
+            Assert.Empty(Args(profile with { Protocol = "WebDAV" }));
+            Assert.Empty(Args(profile with { DirTime = 1 }));
+            Assert.Empty(Args(profile with { Name = "" }));
+        }
+    }
+
+    [Fact]
     public void ExplicitConnectionOnly()
     {
         var manual = new Profile { PcEditing = true, ReadOnly = false };

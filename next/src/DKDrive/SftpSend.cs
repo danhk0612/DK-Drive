@@ -15,12 +15,13 @@ internal static class SftpSend
         CancellationToken token) => Send(plan, profile, secret, item, item.Name, token, true);
 
     internal static bool SendClosed(MountPlan plan, Profile profile, string secret, RecoveryItem item,
-        ServerIdentity mountPin, CancellationToken token, Action<Guid> confirmed) =>
-        Send(plan, profile, secret, item, item.Name, token, item.Receipt!.Baseline != null, mountPin, confirmed);
+        ServerIdentity mountPin, CancellationToken token, Action<Guid> confirmed, NewFileObservation.Batch batch) =>
+        Send(plan, profile, secret, item, item.Name, token, item.Receipt!.Baseline != null, mountPin, confirmed,
+            item.Receipt.Baseline == null ? batch : null);
 
     static bool Send(MountPlan plan, Profile profile, string secret, RecoveryItem item,
         string destination, CancellationToken token, bool replace, ServerIdentity? mountPin = null,
-        Action<Guid>? confirmed = null)
+        Action<Guid>? confirmed = null, NewFileObservation.Batch? batch = null)
     {
         if (SftpCreate.Reserved(item.Name) || SftpCreate.Reserved(destination))
             throw new SftpCreate.Rejected("DK-Drive 내부 파일은 전송하거나 교체할 수 없습니다.");
@@ -109,17 +110,17 @@ internal static class SftpSend
                 OriginalIntact, UploadIntact, Rename, null, null, Available)) return false;
             var selected = new NewFileRequest.Result(destination, entry.Id, SftpCreate.Confirmation.Unverified)
                 { Replacement = replace };
-            var result = store.Query(selected, secret, token);
+            var result = store.Query(selected, secret, token, batch?.Reader);
             if (result.Status != SftpCreate.Confirmation.Confirmed) return false;
             if (mountPin == null) return true;
             // Finish rechecks this exact request over a separate connection. Release
             // the two handles it must archive, keeping the local edit locked.
             prepared.Dispose();
             request.Dispose();
-            if (!store.Finish(result, secret, token)) return false;
+            if (!store.Finish(result, secret, token, batch?.Verifier)) return false;
             confirmed?.Invoke(entry.Id);
             return true;
-        }, token);
+        }, token, batch?.Writer);
     }
 
     static readonly Lock probeCleanup = new();

@@ -4,6 +4,76 @@ using Xunit;
 
 public class NewRequestTests
 {
+    [Fact]
+    public void BatchSeparatesSessionsAndExpiresAtFileLimit()
+    {
+        using var batch = new NewFileObservation.Batch();
+        Assert.NotSame(batch.Writer, batch.Reader);
+        Assert.NotSame(batch.Reader, batch.Verifier);
+        Assert.NotSame(batch.Writer, batch.Verifier);
+        batch.BeginFile();
+        var owner = new Profile();
+        batch.Writer.Owner = batch.Reader.Owner = batch.Verifier.Owner = owner;
+        for (int i = 1; i < 64; i++) batch.BeginFile();
+        Assert.Same(owner, batch.Reader.Owner);
+        batch.BeginFile();
+        Assert.Null(batch.Writer.Owner);
+        Assert.Null(batch.Reader.Owner);
+        Assert.Null(batch.Verifier.Owner);
+        batch.Writer.Owner = owner;
+        batch.Reset();
+        Assert.Null(batch.Writer.Owner);
+    }
+
+    [Fact]
+    public void TransferScanKeepsEverySourceAndDestinationConflict()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            const string source = @"자료\a.txt", destination = @"자료\b.txt";
+            const string dirty = """{"Size":1,"Dirty":true,"Rs":[{"Pos":0,"Size":1}]}""";
+            void Write(string relative, string text = "a")
+            {
+                string path = Path.Combine(root.FullName, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, text);
+            }
+            Write("current/stage/자료/a.txt");
+            Write("current/vfs/stage1/자료/a.txt");
+            Write("current/vfsMeta/stage1/자료/a.txt", dirty.Replace("true", "false"));
+            Write("current/vfs/session/자료/B.txt");
+            Write("current/vfsMeta/session/자료/B.txt", dirty);
+            // Different spellings in the two trees remain separate, unresolved candidates.
+            Write("previous/vfs/session/자료/a.txt");
+            Write("previous/vfsMeta/session/자료/A.txt", dirty);
+            root.CreateSubdirectory("previous/stage/자료/B.txt");
+            Write("previous/stage/other/a.txt");
+            Write("current/vfs/session/other/b.txt");
+            Write("current/vfsMeta/session/other/b.txt", dirty);
+            for (int i = 0; i < 256; i++) Write($"current/stage/자료/{i}.txt");
+
+            var all = PendingCache.Inspect(root.FullName);
+            var matches = PendingCache.InspectForTransfer(root.FullName, source, destination, default);
+            Assert.Equal(5, matches.Count);
+            Assert.Equal(2, matches.Count(item => item.Complete));
+            Assert.Single(matches, item => item.EmptyFolder);
+            var expected = all.Where(item => item.Name.Equals(source, StringComparison.OrdinalIgnoreCase) ||
+                item.Name.Equals(destination, StringComparison.OrdinalIgnoreCase));
+            foreach (var item in expected)
+            {
+                var actual = Assert.Single(matches, match => match.PathOnDisk == item.PathOnDisk);
+                Assert.Equal(item.InspectedHash, actual.InspectedHash);
+                Assert.Equal(item, actual with { InspectedHash = item.InspectedHash });
+            }
+            Assert.Equal(3, PendingCache.InspectForTransfer(root.FullName, source, source, default).Count);
+            Assert.Equal(all.Count, PendingCache.CountPending(root.FullName));
+            Assert.Throws<OperationCanceledException>(() =>
+                PendingCache.InspectForTransfer(root.FullName, source, destination, new(true)));
+        }
+        finally { root.Delete(true); }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

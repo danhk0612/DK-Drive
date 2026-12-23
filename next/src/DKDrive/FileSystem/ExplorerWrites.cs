@@ -4,8 +4,8 @@ namespace DKDrive;
 internal sealed class ExplorerWrites(MountPlan plan, Profile profile, string secret, ServerIdentity pin)
 {
     internal VerifiedRetention Retention { get; } = new(plan, profile);
-    internal bool Publish(string name, byte[] digest, CancellationToken token) =>
-        ExplorerSave.Publish(plan, profile, secret, pin, name, digest, Retention, token);
+    internal bool Publish(string name, byte[] digest, CancellationToken token, NewFileObservation.Batch batch) =>
+        ExplorerSave.Publish(plan, profile, secret, pin, name, digest, Retention, token, batch);
 
     internal Func<bool> Prepare(string source, string? destination, string digest, CancellationToken token)
     {
@@ -19,7 +19,7 @@ sealed partial class PcDrive
 {
     internal sealed partial class EditVolume
     {
-        internal Func<string, byte[], CancellationToken, bool>? Publish { get; init; }
+        internal Func<string, byte[], CancellationToken, NewFileObservation.Batch, bool>? Publish { get; init; }
         internal VerifiedRetention? Retention { get; init; }
         internal Func<string, string?, string, CancellationToken, Func<bool>>? PrepareMove { get; init; }
         readonly Dictionary<FileStream, object> writers = [];
@@ -53,7 +53,7 @@ sealed partial class PcDrive
                 }
             });
         }
-        sealed record Work(string Name, CancellationToken Token, Func<CancellationToken, bool> Apply, object? WriterNode)
+        sealed record Work(string Name, CancellationToken Token, Func<CancellationToken, NewFileObservation.Batch, bool> Apply, object? WriterNode)
         {
             internal CancellationTokenSource? Active;
             internal bool Suppressed;
@@ -146,10 +146,10 @@ sealed partial class PcDrive
             if (!writers.Remove((FileStream)file) || --writerCounts[node] != 0) return;
             writerCounts.Remove(node);
             if (!sealedEdits.Remove(node, out var edit)) return;
-            RunBackground(edit.Name, edit.Token, token => Publish!(edit.Name, edit.Digest, token), node);
+            RunBackground(edit.Name, edit.Token, (token, batch) => Publish!(edit.Name, edit.Digest, token, batch), node);
         }
 
-        void RunBackground(string name, CancellationToken token, Func<CancellationToken, bool> work, object? writerNode)
+        void RunBackground(string name, CancellationToken token, Func<CancellationToken, NewFileObservation.Batch, bool> work, object? writerNode)
         {
             var entry = new Work(name, token, work, writerNode);
             if (writerNode != null) submissions.Add(writerNode, entry);
@@ -183,6 +183,7 @@ sealed partial class PcDrive
 
         void ProcessQueue()
         {
+            using var batch = new NewFileObservation.Batch();
             bool due = true;
             while (true)
             {
@@ -209,6 +210,7 @@ sealed partial class PcDrive
                     due = false;
                     try
                     {
+                        batch.Reset();
                         Retention!.Trim(trimStop!.Token);
                         retentionDeferred = Retention.Deferred;
                         retentionUsage = $" · 중복본 {Retention.ManagedBytes / 1048576d:N1} MiB";
@@ -236,7 +238,9 @@ sealed partial class PcDrive
                     try
                     {
                         token.ThrowIfCancellationRequested();
-                        ok = entry.Apply(token);
+                        if (entry.WriterNode == null) batch.Reset();
+                        else batch.BeginFile();
+                        ok = entry.Apply(token, batch);
                         due |= ok;
                     }
                     finally { publishing.Release(); }
@@ -248,7 +252,11 @@ sealed partial class PcDrive
                     CancelWrites();
                 }
                 catch (Exception) { /* Keep the PC edit or journal for explicit review. */ }
-                finally { lock (gate) FinishWork(entry, ok); }
+                finally
+                {
+                    lock (gate) FinishWork(entry, ok);
+                    if (!ok || token.IsCancellationRequested) batch.Reset();
+                }
             }
         }
 
@@ -354,7 +362,7 @@ sealed partial class PcDrive
                 digest != request.Digest || request.Token.IsCancellationRequested)
             { review = true; RequestRefresh(); return; }
             Reserve(request.Name);
-            RunBackground(request.Name, request.Token, _ => request.Apply(), null);
+            RunBackground(request.Name, request.Token, (_, _) => request.Apply(), null);
         }
     }
 }

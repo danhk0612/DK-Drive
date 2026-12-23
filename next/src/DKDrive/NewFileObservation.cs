@@ -7,12 +7,74 @@ namespace DKDrive;
 // Recovery opens a fresh pinned session. It never runs the trial's mutation probes.
 internal static class NewFileObservation
 {
+    // Scoped to a single serial queue drain. Never share a writer with either verifier.
+    internal sealed class Batch : IDisposable
+    {
+        internal readonly Session Writer = new(), Reader = new(), Verifier = new();
+        int used;
+        long deadline;
+
+        internal void BeginFile()
+        {
+            if (used >= 64 || Environment.TickCount64 >= deadline) Reset();
+            if (used++ == 0) deadline = Environment.TickCount64 + 15000;
+        }
+
+        internal void Reset()
+        {
+            // A failed transport shutdown must not strand the remaining queue.
+            static void Release(Session session)
+            {
+                try { session.Close(); }
+                catch (Exception) { /* Close detaches both resources before disposal. */ }
+            }
+            Release(Writer);
+            Release(Reader);
+            Release(Verifier);
+            used = 0;
+        }
+
+        public void Dispose() => Reset();
+    }
+
+    internal sealed class Session : IDisposable
+    {
+        internal PrivateKeyFile? Key;
+        internal SftpClient? Client;
+        internal Profile? Owner;
+        internal ServerIdentity? Pin;
+
+        internal void Close()
+        {
+            var client = Client;
+            var key = Key;
+            Client = null;
+            Key = null;
+            Owner = null;
+            Pin = null;
+            try { client?.Dispose(); }
+            finally { key?.Dispose(); }
+        }
+
+        public void Dispose() => Close();
+    }
+
     internal static T Connected<T>(Profile p, string secret, MountPlan plan, ServerIdentity pin,
-        Func<SftpClient, T> run, CancellationToken token = default)
+        Func<SftpClient, T> run, CancellationToken token = default, Session? session = null)
     {
         token.ThrowIfCancellationRequested();
-        using var key = SftpCreate.OpenKey(p.Key, secret);
-        using var connection = key == null
+        using var single = session == null ? new Session() : null;
+        session ??= single!;
+        if (session.Client != null)
+        {
+            if (!ReferenceEquals(p, session.Owner) || session.Pin != pin) throw new RecoveryChanged();
+            if (session.Client.IsConnected) return run(session.Client);
+            session.Close();
+        }
+        session.Owner = p;
+        session.Pin = pin;
+        var key = session.Key = SftpCreate.OpenKey(p.Key, secret);
+        var connection = session.Client = key == null
             ? new SftpClient(p.Host.Trim('[', ']'), p.Port, p.User, secret)
             : new SftpClient(p.Host.Trim('[', ']'), p.Port, p.User, key);
         MountPlan.ReadHostKeyFailure? trustFailure = null;
@@ -29,7 +91,8 @@ internal static class NewFileObservation
     }
 
     internal static SftpCreate.Confirmation Query(MountPlan plan, Profile p, string secret,
-        NewFileRequest.Entry entry, NewFileRequest.Permissions access, CancellationToken token, bool restore = false)
+        NewFileRequest.Entry entry, NewFileRequest.Permissions access, CancellationToken token, bool restore = false,
+        Session? session = null)
     {
         token.ThrowIfCancellationRequested();
         _ = SftpCreate.RelativePath(p, entry.Name);
@@ -45,7 +108,7 @@ internal static class NewFileObservation
                 : Observe(reader, entry, access, token);
             token.ThrowIfCancellationRequested();
             return store.Pin() == pin ? status : SftpCreate.Confirmation.Unverified;
-        }, token);
+        }, token, session);
     }
 
     internal static NewFileRequest.Permissions? ReadAccess(SftpClient client, string path) =>

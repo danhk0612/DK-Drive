@@ -43,7 +43,7 @@ internal static class BulkStopChecks
             ReportChanges = _ => { },
             CacheLimit = 1 << 20,
             PrepareMove = (_, _, _, _) => throw new IOException("unexpected move"),
-            Publish = (name, digest, token) =>
+            Publish = (name, digest, token, _) =>
             {
                 sent.Add(name);
                 if (sent.Count == 1 && mode is "queue" or "order" or "late-delete" or "unsupported")
