@@ -36,7 +36,7 @@ internal static class ExplorerWriteChecks
         }
         finally { temp.Delete(true); }
         Console.WriteLine("PASS archive verified handle");
-        foreach (string mode in new[] { "manual", "complete", "conflict", "offline", "delete", "cancel", "move", "failed-delete", "partial" })
+        foreach (string mode in new[] { "manual", "complete", "conflict", "offline", "delete", "cancel", "move", "shell-move", "occupied", "failed-delete", "partial" })
         {
             var root = Directory.CreateTempSubdirectory("dk-explorer-");
             try { Verify(root.FullName, mode); }
@@ -54,6 +54,8 @@ internal static class ExplorerWriteChecks
         var stage = Area("stage");
         var reads = Area("reads");
         var files = new Dictionary<string, byte[]> { ["one"] = [73] };
+        const string shellTarget = @"\nested\one";
+        if (mode == "occupied") files.Add(shellTarget[1..], [92]);
         const string source = @"\one", target = @"\nested\two";
         int calls = 0, previews = 0;
         using var started = new ManualResetEventSlim();
@@ -143,15 +145,28 @@ internal static class ExplorerWriteChecks
         {
             Check(volume.Open(source, 0, 0x110080, out var n, out var d, out _, out _) == 0, "source");
             Check(volume.Rename(n, d, source, target, true) != 0 && previews == 0, "replace bypass");
-            if (mode == "move")
+            if (mode is "shell-move" or "occupied")
+            {
+                Check(volume.Open(@"\nested", 0, 1, out var folder, out var handle, out _, out _) == 0, "folder");
+                volume.Close(folder, handle);
+                if (mode == "occupied")
+                {
+                    Check(volume.Open(shellTarget, 0, 1, out var other, out var reader, out _, out _) == 0, "occupied target");
+                    volume.Close(other, reader);
+                }
+                Check((volume.Rename(n, d, source, shellTarget, true) == 0) == (mode == "shell-move"), "shell move");
+            }
+            else if (mode == "move")
                 Check(volume.Rename(n, d, source, target, false) == 0, "rename");
             else
                 Check(volume.CanDelete(n, d, source) == 0 && calls == 0, "premature removal");
             volume.Cleanup(n, d, source, mode is "delete" or "failed-delete" ? 1u : 0u);
             volume.Close(n, d);
             Idle();
-            Check(previews == 1 && calls == (mode == "cancel" ? 0 : 1), "unexpected replay");
-            Check(files.ContainsKey("one") == (mode is "cancel" or "failed-delete"), "wrong removal");
+            Check(previews == (mode == "occupied" ? 0 : 1) && calls == (mode is "cancel" or "occupied" ? 0 : 1), "unexpected replay");
+            Check(files.ContainsKey("one") == (mode is "cancel" or "failed-delete" or "occupied"), "wrong removal");
+            if (mode == "occupied") Check(files["one"] is [73] && files[shellTarget[1..]] is [92], "clobbered target");
+            if (mode == "shell-move") Check(files[shellTarget[1..]] is [73], "lost move");
             Check(files.ContainsKey(target[1..]) == (mode == "move"), "wrong target");
         }
         Check((volume.ExplorerStatus?.Contains("확인 필요") == true) ==

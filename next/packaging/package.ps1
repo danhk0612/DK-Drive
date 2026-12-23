@@ -14,7 +14,7 @@ if (Test-Path -LiteralPath $output) {
 $work = (New-Item -ItemType Directory -Path "$next\obj\pack-$([guid]::NewGuid().ToString('N'))" -Force).FullName
 $payload = (New-Item -ItemType Directory "$work\payload").FullName
 $publish = "$work\publish"
-dotnet publish "$next\src\DKDrive\DKDrive.csproj" -c Release -o $publish --artifacts-path "$work\artifacts" --no-self-contained -p:PublishSingleFile=false -p:Version=$version -v:q
+dotnet publish "$next\src\DKDrive\DKDrive.csproj" -c Release -o $publish --artifacts-path "$work\artifacts" --no-self-contained -p:PublishSingleFile=false -p:DebugType=None -p:DebugSymbols=false -p:Version=$version -v:q
 if ($LASTEXITCODE) { throw 'Product publish failed' }
 
 # Only the product and the four reviewed NuGet runtime assemblies can ship.
@@ -25,6 +25,13 @@ $published = @(Get-ChildItem -LiteralPath $publish -File -Filter '*.dll' |
     Where-Object Name -ne 'winfsp-msil.dll' | Select-Object -ExpandProperty Name)
 if (Compare-Object ($required -like '*.dll') $published) { throw 'Review the runtime dependency list.' }
 foreach ($name in $required) { Copy-Item -LiteralPath "$publish\$name" -Destination $payload }
+# Omitting the PDB file alone leaves its absolute path in the DLL's CodeView record.
+$assembly = [Reflection.PortableExecutable.PEReader]::new([IO.File]::OpenRead("$payload\DK-Drive.dll"))
+try {
+    if ($assembly.ReadDebugDirectory() | Where-Object { $_.Type -in 'CodeView','EmbeddedPortablePdb' }) {
+        throw 'Remove product debug records from the release payload.'
+    }
+} finally { $assembly.Dispose() }
 $exe = Get-Item "$payload\DK-Drive.exe"
 $pe = [Reflection.PortableExecutable.PEReader]::new([IO.File]::OpenRead($exe.FullName))
 try {

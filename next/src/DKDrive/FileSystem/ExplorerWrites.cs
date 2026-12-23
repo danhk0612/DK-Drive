@@ -284,7 +284,13 @@ sealed partial class PcDrive
 
         int MoveServer(object node, string from, string to, bool replace)
         {
-            if (replace || !Available(from) || !Available(to) || !to.StartsWith('\\') ||
+            // Explorer sets ReplaceIfExists even for a move into an empty folder.
+            // Accept that shape only as a no-clobber move. Never forward replacement
+            // permission to the server or relax either destination check below.
+            if (replace && (!string.Equals(Path.GetFileName(from), Path.GetFileName(to), StringComparison.Ordinal) ||
+                string.Equals(Path.GetDirectoryName(from), Path.GetDirectoryName(to), StringComparison.OrdinalIgnoreCase)))
+                return STATUS_ACCESS_DENIED;
+            if (!Available(from) || !Available(to) || !to.StartsWith('\\') ||
                 ServerSource(node, from, out var digest) is not { } source) return STATUS_ACCESS_DENIED;
             string destination = to[1..];
             if (Occupied(destination)) return STATUS_OBJECT_NAME_COLLISION;

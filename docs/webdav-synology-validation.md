@@ -20,14 +20,16 @@ go build -o bin/dkdrive-webdav-mount.exe ./cmd/dkdrive-webdav-mount
 
 ## 2. HTTPS 연결 변수
 
-`$WebDAVHost`에는 가능하면 Synology WebDAV 인증서에 포함된 호스트 이름을 사용한다. 현재처럼 IP 주소를 사용해 인증서 이름 불일치가 발생하면, 신뢰할 수 있는 내부 NAS를 직접 지정한 경우에만 `$WebDAVSkipTLSVerify`를 `$true`로 둔다. 이 옵션은 인증서의 신원과 신뢰 체인 검증을 모두 건너뛰므로 외부망에서는 사용하지 않는다.
+아래 서버 주소, 계정과 시작 경로는 예시다. 검증용 서버의 값으로 바꿔 사용한다.
+
+`$WebDAVHost`에는 가능하면 Synology WebDAV 인증서에 포함된 호스트 이름을 사용한다. IP 주소를 사용해 인증서 이름 불일치가 발생하면, 신뢰할 수 있는 내부 NAS를 직접 지정한 경우에만 `$WebDAVSkipTLSVerify`를 `$true`로 둔다. 이 옵션은 인증서의 신원과 신뢰 체인 검증을 모두 건너뛰므로 외부망에서는 사용하지 않는다.
 
 ```powershell
 $WebDAVScheme = 'https'
-$WebDAVHost = '192.168.0.150'
+$WebDAVHost = 'nas.example.com'
 $WebDAVPort = 5006
-$WebDAVUser = 'danhk0612'
-$WebDAVRoot = '/home/'
+$WebDAVUser = 'example-user'
+$WebDAVRoot = '/example-share/'
 $WebDAVSkipTLSVerify = $true
 ```
 
@@ -36,7 +38,7 @@ $WebDAVSkipTLSVerify = $true
 2026-08-27 Synology 실서버 검증 상태:
 
 - [x] HTTPS 5006 연결 및 Basic 인증
-- [x] `/home/` 원격 시작 경로 확인
+- [x] `/example-share/` 원격 시작 경로 확인
 - [x] PROPFIND 디렉터리 목록
 - [x] 한글 파일명과 서버 수정 시간 해석
 - [x] 기존 한글 파일 GET 읽기와 내용 일치 확인
