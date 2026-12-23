@@ -232,6 +232,7 @@ sealed partial class PcDrive : IDisposable
         var candidate = new FileSystemHost(volume!)
         {
             SectorSize = 512, SectorsPerAllocationUnit = 8, FileInfoTimeout = 0,
+            PassQueryDirectoryFileName = true,
             CasePreservedNames = true, FlushAndPurgeOnCleanup = true, FileSystemName = "DK-Drive"
         };
         if (StreamReads && networkPrefix != null) candidate.Prefix = networkPrefix;
@@ -868,6 +869,14 @@ sealed partial class PcDrive : IDisposable
             lock (gate)
             {
                 try { return base.GetSecurityByName(raw, out attrs, ref data); }
+                finally { DrainReads(); }
+            }
+        }
+        public override int GetDirInfoByName(object n, object d, string name, out string? normalized, out Info info)
+        {
+            lock (gate)
+            {
+                try { return base.GetDirInfoByName(n, d, name, out normalized, out info); }
                 finally { DrainReads(); }
             }
         }

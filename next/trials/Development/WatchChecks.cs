@@ -35,13 +35,14 @@ internal static class WatchChecks
     {
         var profile = new Profile { DirTime = seconds };
         int calls = 0, revision = 1;
+        bool removed = false;
         Entry[] List(string dir)
         {
             calls++;
             return dir switch
             {
                 "" => [new("sub", true, 0)],
-                "sub" => [new("a", true, 0), new("b", true, 0)],
+                "sub" => removed ? [] : [new("a", true, 0), new("b", true, 0)],
                 @"sub\a" or @"sub\b" => [new("item", false, revision)],
                 _ => throw new IOException("unexpected folder")
             };
@@ -56,6 +57,11 @@ internal static class WatchChecks
             try
             {
                 object cursor = null;
+                int sorted = fs.ListingBuilds;
+                Check(fs.GetDirInfoByName(node, file, "ITEM", out var exact, out var hit) == 0 &&
+                    exact == "item" && hit.FileSize == (ulong)revision, "exact lookup mismatch");
+                Check(fs.GetDirInfoByName(node, file, "desktop.ini", out _, out _) != 0 &&
+                    fs.ListingBuilds == sorted, "missing entry sorted siblings");
                 Check(fs.ReadDirectoryEntry(node, file, "*", null, ref cursor, out var name, out var info)
                     && name == "item" && info.FileSize == (ulong)revision, "listing mismatch");
             }
@@ -67,6 +73,14 @@ internal static class WatchChecks
         revision++;
         fs.RefreshListing();
         Visit(@"\sub\a");
+        Check(fs.Open(@"\sub\a", 0, 1, out var parent, out var handle, out _, out _) == 0, "parent open");
+        removed = true;
+        fs.RefreshListing();
+        try
+        {
+            Check(fs.GetDirInfoByName(parent, handle, "item", out _, out _) != 0, "stale child");
+        }
+        finally { fs.Close(parent, handle); }
     }
 
     public static void Repeat(int rounds)

@@ -1024,20 +1024,43 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
         ulong length = directory ? 0 : checked((ulong)size);
         return new Info { FileAttributes = directory ? 16u : 32u, FileSize = length, AllocationSize = (length + 4095) & ~4095UL };
     }
+    bool LoadDirectory(string dir)
+    {
+        CheckRefresh();
+        if (dir.Length != 0 && (Resolve(@"\" + dir) != dir ||
+            !entries.TryGetValue(dir, out var entry) || !entry.Directory)) return false;
+        Load(dir);
+        return true;
+    }
+
+    // WinFsp can answer an exact-name query without constructing a sorted
+    // enumeration or walking every sibling for a missing shell metadata file.
+    public override int GetDirInfoByName(object n, object d, string name, out string normalized, out Info info)
+    {
+        normalized = null;
+        info = default;
+        string dir = ((Node)n).Name;
+        if (string.IsNullOrEmpty(name) || MountPlan.AmbiguousWindowsName(name))
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        if (!LoadDirectory(dir) || !entries.TryGetValue(Path.Combine(dir, name), out var entry))
+            return Offline ? STATUS_DEVICE_NOT_READY : STATUS_OBJECT_NAME_NOT_FOUND;
+        normalized = Path.GetFileName(entry.Name);
+        info = Describe(entry.Directory, entry.Size);
+        info.LastWriteTime = entry.LastWrite;
+        return 0;
+    }
+
     public override bool ReadDirectoryEntry(object n, object d, string pattern, string marker, ref object context, out string leaf, out Info info)
     {
         string dir = ((Node)n).Name;
         if (context == null)
         {
-            CheckRefresh();
-            if (dir.Length != 0 && (Resolve(@"\" + dir) != dir ||
-                !entries.TryGetValue(dir, out var entry) || !entry.Directory))
+            if (!LoadDirectory(dir))
             {
                 leaf = null;
                 info = default;
                 return false;
             }
-            Load(dir);
             // Windows may resume the same directory many times with a marker.
             // Keep each cursor on its immutable snapshot until the batch ends.
             if (!listings.TryGetValue(dir, out var children))
