@@ -1133,6 +1133,7 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
     }
 
     protected virtual void Observed(Entry entry, string hash) { }
+    internal bool VerifyOnEdit { get; init; }
     protected virtual SftpEditBase CaptureOriginal(string name, string digest) => null;
 
     void RememberOrigin(string name, string hash)
@@ -1350,12 +1351,24 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
                         long generation = generationId;
                         string digest = OriginParent(name)?.Files.GetValueOrDefault(name);
                         small.TryGetValue(name, out var verified);
-                        var evidence = digest == null ? null : CaptureOriginal(name, digest);
+                        // Verify the bytes used for this preview, even when origin history
+                        // cannot authorize replacement. Never promote an ambiguous name.
+                        string seed = VerifyOnEdit
+                            ? (verified == null ? cache?.Hash : Convert.ToHexString(SHA256.HashData(verified)))
+                            : digest;
+                        var evidence = seed == null ? null : CaptureOriginal(name, seed);
                         if (!node.Linked || node.Name != name || !ReadCurrent(generation) || Offline ||
                             local.Contains(name) || reads.GetValueOrDefault(name) != cache ||
-                            small.GetValueOrDefault(name) != verified)
-                            return retryLength ? OpenFile(raw, access, out n, out d, out info, false) : STATUS_IO_DEVICE_ERROR;
-                        node.EditBase = evidence;
+                            small.GetValueOrDefault(name) != verified || node.Preview != null ||
+                            OriginParent(name)?.Files.GetValueOrDefault(name) != digest)
+                            return !VerifyOnEdit && retryLength ? OpenFile(raw, access, out n, out d, out info, false) : STATUS_IO_DEVICE_ERROR;
+                        if (VerifyOnEdit && (evidence == null || evidence.Digest != seed ||
+                            (digest != null && digest != seed)))
+                        {
+                            RequestRefresh();
+                            return STATUS_IO_DEVICE_ERROR;
+                        }
+                        node.EditBase = digest == null ? null : evidence;
                         long length = verified?.LongLength ?? entries[name].Size;
                         RequireSpace(length);
                         Directory.CreateDirectory(folder);
@@ -1378,7 +1391,7 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
                                 {
                                     // Never attach a private copy to a newer node or discard its cache.
                                     Retire(path);
-                                    return retryLength ? OpenFile(raw, access, out n, out d, out info, false) : STATUS_IO_DEVICE_ERROR;
+                                    return !VerifyOnEdit && retryLength ? OpenFile(raw, access, out n, out d, out info, false) : STATUS_IO_DEVICE_ERROR;
                                 }
                                 if (!valid)
                                 {

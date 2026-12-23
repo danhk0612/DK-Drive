@@ -171,7 +171,9 @@ sealed partial class PcDrive : IDisposable
         var stage = Area("stage");
         var history = Area("history");
         Area("receipts");
-        reader = new Reader(control) { VerifyDownloads = true };
+        // Only pinned SFTP writers can defer the independent read to edit open.
+        bool verifyOnEdit = !StreamReads && !profile.ReadOnly && CaptureBase != null;
+        reader = new Reader(control) { VerifyDownloads = !verifyOnEdit };
         HttpRequestException? rootFailure = null;
         Entry[] List(string dir) => Read(cancel =>
         {
@@ -208,6 +210,7 @@ sealed partial class PcDrive : IDisposable
             ReportRename = (from, to) => notifications?.Renamed(from, to),
             ReadToken = CurrentReadToken,
             CaptureBase = CaptureBase,
+            VerifyOnEdit = verifyOnEdit,
             Publish = Writes == null ? null : Writes.Publish,
             Retention = Writes?.Retention,
             PrepareMove = Writes == null ? null : Writes.Prepare,
@@ -1069,17 +1072,27 @@ sealed partial class PcDrive : IDisposable
 
         public bool BeginStop()
         {
-            if (!Monitor.TryEnter(gate)) return false;
-            try
+            // The last confirmation can be followed immediately by a short
+            // retention pass. Let it finish outside the lock, then recheck
+            // writers and queued paths before accepting a disconnect.
+            for (int attempt = 0; ; attempt++)
             {
-                if (active.Count != 0 || busyPaths.Count != 0 || trimming) return false;
-                stopping = true;
-                // Pausing reads during a normal detach must not look like a
-                // cancelled transfer in the final status.
-                linkedSession?.Dispose();
-                return true;
+                if (!Monitor.TryEnter(gate, 20)) return false;
+                try
+                {
+                    if (active.Count != 0 || busyPaths.Count != 0) return false;
+                    if (!trimming)
+                    {
+                        stopping = true;
+                        // Pausing reads during a normal detach must not look like a
+                        // cancelled transfer in the final status.
+                        linkedSession?.Dispose();
+                        return true;
+                    }
+                }
+                finally { Monitor.Exit(gate); }
+                if (attempt != 0 || !SpinWait.SpinUntil(() => !trimming, 250)) return false;
             }
-            finally { Monitor.Exit(gate); }
         }
 
         public override int GetVolumeInfo(out Fsp.Interop.VolumeInfo info)
