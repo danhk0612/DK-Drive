@@ -4,7 +4,7 @@ sealed partial class PcDrive
 {
     internal sealed partial class EditVolume
     {
-        internal Func<string?, string?, CancellationToken, bool>? ChangeFolder { get; init; }
+        internal Func<SftpFolderActions.Request, CancellationToken, bool>? ChangeFolder { get; init; }
 
         // File and directory opens can share a node. Keep a count until the last
         // Close, including metadata handles that do not own a stream.
@@ -26,9 +26,14 @@ sealed partial class PcDrive
             folderDeletes.Remove(node);
             if (ChangeFolder == null || !Available(raw) || FolderSource(node, raw) is not { } name)
                 return STATUS_ACCESS_DENIED;
-            if (FolderBusy(name)) return STATUS_SHARING_VIOLATION;
+            if (opening != 0 || publishing.CurrentCount == 0 || FolderBusy(name)) return STATUS_SHARING_VIOLATION;
             if (!FolderEmpty(name)) return STATUS_DIRECTORY_NOT_EMPTY;
             if (FolderSource(node, raw) != name) return STATUS_ACCESS_DENIED;
+            // Cleanup cannot return an error. Reject known conflicts while
+            // Windows can still report a failure, then recheck at commit.
+            int status = MutateFolder(node, raw, null, checkOnly: true);
+            if (status != 0) return status;
+            if (FolderSource(node, raw) != name || !Available(raw)) return STATUS_SHARING_VIOLATION;
             folderDeletes.Add(node, (raw, WriteToken()));
             return 0;
         }
@@ -44,7 +49,7 @@ sealed partial class PcDrive
             }
         }
 
-        int MutateFolder(object? node, string? from, string? to)
+        int MutateFolder(object? node, string? from, string? to, bool checkOnly = false)
         {
             if (ChangeFolder == null || (from == null && to == null) ||
                 (from != null && !Available(from)) || (to != null && !Available(to)))
@@ -65,9 +70,11 @@ sealed partial class PcDrive
             try
             {
                 var token = WriteToken();
-                if (!VerifyOutsideGate(() => ChangeFolder(source, destination, token)))
+                var request = new SftpFolderActions.Request(source, destination,
+                    node == null ? 0 : FolderStamp(node), checkOnly);
+                if (!VerifyOutsideGate(() => ChangeFolder(request, token)))
                     return STATUS_ACCESS_DENIED;
-                if (source != null) ForgetFolder(source);
+                if (!checkOnly && source != null) ForgetFolder(source);
                 return 0;
             }
             catch (Exception)
@@ -77,7 +84,7 @@ sealed partial class PcDrive
             }
             finally
             {
-                RequestRefresh();
+                if (!checkOnly) RequestRefresh();
                 if (source != null) Release(source);
                 if (destination != null) Release(destination);
                 changingFrom = changingTo = null;

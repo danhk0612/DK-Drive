@@ -73,6 +73,33 @@ public class FileActionTests
     }
 
     [Fact]
+    public void FolderChangesPreserveRestoreTargets()
+    {
+        using var state = new LocalState();
+        var journal = state.Journal;
+        var ticket = state.Ticket() with { Destination = @"Reports\old\after.txt" };
+        using var lease = journal.Lease();
+        using var held = journal.Begin(ticket);
+        Assert.True(journal.BlocksFolderChange("reports", null, default));
+        Assert.True(journal.BlocksFolderChange("other", @"Reports\old", default));
+        Assert.False(journal.BlocksFolderChange("report", "Reports2", default));
+        Assert.False(journal.Spent(ticket.Id));
+        journal.ReserveRestore(ticket.Id);
+        Assert.False(journal.BlocksFolderChange("Reports", null, default));
+        var next = state.Ticket() with { Destination = @"Reports\moved" };
+        using var active = journal.Begin(next);
+        using var later = journal.Begin(state.Ticket() with
+        {
+            CreatedUtc = next.CreatedUtc.AddSeconds(1),
+            Source = next.Destination, Destination = @"Other\moved"
+        });
+        Assert.False(journal.BlocksFolderChange("Reports", null, default));
+        Assert.True(journal.BlocksFolderChange("Other", null, default));
+        File.WriteAllBytes(Path.ChangeExtension(journal.CopyPath(Guid.NewGuid()), "ticket"), [1]);
+        Assert.True(journal.BlocksFolderChange("Reports", null, default));
+    }
+
+    [Fact]
     public void RestoreIntentSurvivesRestart()
     {
         using var state = new LocalState();

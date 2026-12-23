@@ -7,8 +7,8 @@ internal sealed class ExplorerWrites(MountPlan plan, Profile profile, string sec
     internal bool Publish(string name, byte[] digest, CancellationToken token, NewFileObservation.Batch batch) =>
         ExplorerSave.Publish(plan, profile, secret, pin, name, digest, Retention, token, batch);
 
-    internal bool Folder(string? from, string? to, CancellationToken token) =>
-        SftpFolderActions.Apply(plan, profile, secret, pin, from, to, token);
+    internal bool Folder(SftpFolderActions.Request request, CancellationToken token) =>
+        SftpFolderActions.Apply(plan, profile, secret, pin, request, token);
 
     internal Func<bool> Prepare(string source, string? destination, string digest, CancellationToken token)
     {

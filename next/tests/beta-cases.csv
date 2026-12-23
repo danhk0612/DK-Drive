@@ -16,6 +16,7 @@ UI,1,Dpi.RecoveryLocationKeepsSuffixAndWholeTextElements
 Host,1,EditEvidenceTests.ReceiptExtensionRequiresMatchingDigestAndCompleteMetadata
 Host,3,EditEvidenceTests.ReplacementCannotAdoptLaterEvidenceOrBecomeNewUpload
 Host,1,FileActionTests.ExportRetainsOriginalBytes
+Host,1,FileActionTests.FolderChangesPreserveRestoreTargets
 Host,1,FileActionTests.JournalBindsProfileAndTicket
 Host,1,FileActionTests.RestoreIntentSurvivesRestart
 Host,1,FileActionTests.UnsafePreviewDoesNotStart

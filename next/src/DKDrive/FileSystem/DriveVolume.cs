@@ -625,6 +625,7 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
     }
 
     protected virtual bool FolderOpen(object node) => false;
+    protected static ulong FolderStamp(object handle) => ((Node)handle).LastWrite;
     protected static bool IsFolder(object handle) => handle is Node { Directory: true };
     protected string FolderSource(object handle, string raw) =>
         handle is Node { Directory: true, Linked: true } node && node.Name.Length != 0 &&

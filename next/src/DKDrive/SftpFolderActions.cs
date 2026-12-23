@@ -114,9 +114,13 @@ internal static class SftpFolderActions
         }
     }
 
+    internal sealed record Request(string? From, string? To, ulong OpenedAtStamp, bool CheckOnly);
+
     internal static bool Apply(MountPlan plan, Profile profile, string secret, ServerIdentity pin,
-        string? from, string? to, CancellationToken token)
+        Request request, CancellationToken token)
     {
+        var (from, to, stamp, checkOnly) = request;
+        if (checkOnly && (from == null || to != null)) return false;
         token.ThrowIfCancellationRequested();
         if (profile.Protocol != "SFTP" || profile.ReadOnly || profile.Id == Guid.Empty ||
             (from == null && to == null)) return false;
@@ -126,6 +130,9 @@ internal static class SftpFolderActions
         if (!Allowed(from) || !Allowed(to)) return false;
         if (from != null && to != null && (to + "\\").StartsWith(from + "\\", StringComparison.OrdinalIgnoreCase))
             return false;
+        var journal = new SftpActionJournal(plan, profile);
+        using var lease = from == null ? null : journal.Lease();
+        if (from != null && journal.BlocksFolderChange(from, to, token)) return false;
         var store = new NewFileRequest(plan, profile);
         using var trust = File.OpenRead(plan.KnownHosts);
         if (store.Pin() != pin) return false;
@@ -142,7 +149,11 @@ internal static class SftpFolderActions
             }
             string? source = Resolve(from), destination = Resolve(to);
             var original = source == null ? null : Inspect(client, source, token);
-            if (source != null && original == null) return false;
+            // Compare with the directory Windows opened, not just two fresh
+            // observations of a possible replacement at the same path.
+            if (source != null && (original == null || stamp == 0 ||
+                (ulong)original.Modified.ToFileTimeUtc() != stamp)) return false;
+            if (checkOnly) return Empty(client, source!);
             if (destination != null && !Missing(client, destination, token)) return false;
             if (source != null && destination != null &&
                 (!Movable(client, source, token) || !RefusesReplacement(client, source, destination, token)))

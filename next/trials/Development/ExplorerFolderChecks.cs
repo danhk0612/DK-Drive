@@ -9,7 +9,7 @@ internal static class ExplorerFolderChecks
 
     internal static void Run()
     {
-        foreach (var mode in new[] { "readonly", "manual", "create", "move", "delete", "failed", "cancel", "pending", "zero", "zero-delete", "changed" })
+        foreach (var mode in new[] { "readonly", "manual", "create", "move", "delete", "failed", "cancel", "pending", "zero", "zero-delete", "changed", "cached", "before-delete", "during-delete", "transmitting" })
         {
             var temp = Directory.CreateTempSubdirectory("dk-folders-");
             try { Run(temp.FullName, mode); }
@@ -31,8 +31,11 @@ internal static class ExplorerFolderChecks
             .Select(x => new Entry(Path.GetFileName(x), true, 0, stamp)).ToArray();
         using var started = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
-        bool Apply(string from, string to, CancellationToken token)
+        bool Apply(SftpFolderActions.Request request, CancellationToken token)
         {
+            var (from, to, openedStamp, checkOnly) = request;
+            if (openedStamp != stamp) return false;
+            if (checkOnly) return true;
             calls++;
             if (mode == "failed") return false;
             if (mode is "move" or "zero")
@@ -49,7 +52,15 @@ internal static class ExplorerFolderChecks
             (_, _, _) => throw new IOException("unexpected read"), p)
         {
             ReportChanges = _ => { },
-            Publish = mode == "manual" ? null : (_, _, _, _) => false,
+            Publish = mode == "manual" ? null : (_, _, _, _) =>
+            {
+                if (mode == "transmitting")
+                {
+                    started.Set();
+                    release.Wait(5000);
+                }
+                return false;
+            },
             ChangeFolder = Apply,
             CacheLimit = 1 << 20
         };
@@ -69,6 +80,38 @@ internal static class ExplorerFolderChecks
                 else Check(calls == 0, "unapproved creation");
                 return;
             }
+            if (mode is "before-delete" or "during-delete" or "transmitting")
+            {
+                Check(fs.Open(empty, 1, 1, out var dir, out var d, out _, out _) == 0, "open candidate");
+                if (mode == "transmitting")
+                {
+                    Check(fs.Create(@"\one\local", 0, 3, 0, null, 0, out var file, out var f, out _, out _) == 0, "start upload");
+                    fs.Cleanup(file, f, @"\one\local", 0);
+                    fs.Close(file, f);
+                    try
+                    {
+                        Check(started.Wait(5000), "publisher did not start");
+                        Check(fs.CanDelete(dir, d, empty) != 0, "approved delete during upload");
+                    }
+                    finally { release.Set(); }
+                    Check(SpinWait.SpinUntil(() => !fs.WaitingForClose, 5000), "upload did not drain");
+                }
+                else if (mode == "before-delete")
+                {
+                    stamp++;
+                    Check(fs.CanDelete(dir, d, empty) != 0, "approved replacement deletion");
+                }
+                else
+                {
+                    Check(fs.CanDelete(dir, d, empty) == 0, "initial delete");
+                    stamp++;
+                    fs.Cleanup(dir, d, empty, 1);
+                    Check(fs.ExplorerStatus.Contains("확인 필요"), "lost late conflict");
+                }
+                fs.Close(dir, d);
+                Check(calls == 0 && tree.Contains("two"), "deleted replacement");
+                return;
+            }
             if (mode == "zero-delete") mode = "delete";
             if (mode is "delete" or "failed" or "cancel")
             {
@@ -81,10 +124,10 @@ internal static class ExplorerFolderChecks
                 return;
             }
             Check(fs.Open(folder, 1, 1, out var parent, out var ph, out _, out _) == 0, "open folder");
-            if (mode == "changed")
+            if (mode is "changed" or "cached")
             {
                 stamp++;
-                fs.RequestRefresh();
+                if (mode == "changed") fs.RequestRefresh();
                 Check(fs.Rename(parent, ph, folder, @"\other", false) != 0 && calls == 0, "changed folder moved");
                 fs.Close(parent, ph);
                 return;
