@@ -4,6 +4,8 @@
 
 [정식판 다운로드](https://github.com/danhk0612/DK-Drive/releases/tag/v1.1.0) · [설치와 복구 안내](next/BETA-GUIDE.md) · [1.1.0 변경 사항](docs/releases/v1.1.0.md) · [라이선스](LICENSE)
 
+개발을 이어가려면 [새 채팅 인계 문서](next/HANDOFF.md)부터 읽으세요. [실사용 점검표와 후속 개발 계획](next/ROADMAP.md)에서 관찰 항목과 다음 작업을 확인할 수 있습니다.
+
 ## 1.1.0 지원 범위
 
 | 프로토콜 | 지원 기능 |

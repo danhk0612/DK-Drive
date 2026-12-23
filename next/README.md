@@ -2,6 +2,8 @@
 
 참빛바다 · Windows 11 x64 · v1.1.0 정식판
 
+**개발 재개** · [현재 상태와 첫 작업](HANDOFF.md) · [실사용 점검과 후속 계획](ROADMAP.md)
+
 [v1.1.0 개발과 성능 측정](V1.1.md) · [v1.1.0 정식판 사용 안내와 지원 범위](BETA-GUIDE.md) · [개발·배포 순서](BETA-RELEASE.md) · [진행 기록](PLAN.md) · [설치와 복귀](packaging/START-HERE.txt) · [개발판](dev/README.md) · [WinFsp 시험](trials/WinFsp/README.md) · [인계 기록](STATUS-2026-12-21.md)
 
 기존 Go 제품과 분리된 WinForms 앱이다. 저장소 루트에서 PowerShell 7 x64, .NET 10 SDK와 WinFsp .NET 바인딩으로 [호스트 검사](tests/BETA-CHECKS.md)와 [패키징](packaging/README.md)을 실행한다.
