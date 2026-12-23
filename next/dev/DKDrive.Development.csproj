@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <DevelopmentBuild>true</DevelopmentBuild>
+    <DefineConstants>$(DefineConstants);DK_DEVELOPMENT</DefineConstants>
+  </PropertyGroup>
+  <Import Project="../src/DKDrive/DKDrive.props" />
+</Project>

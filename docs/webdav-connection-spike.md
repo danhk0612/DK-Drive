@@ -20,13 +20,15 @@ Basic 인증 자체는 자격 증명을 암호화하지 않는다. 외부 네트
 
 Synology WebDAV Server의 기본 포트는 HTTP 5005, HTTPS 5006이며 설정에서 변경할 수 있다. 아래 예시는 HTTPS 5006을 사용한다.
 
+아래 서버 주소, 계정과 시작 경로는 예시다. 검증용 서버의 값으로 바꿔 사용한다.
+
 ```powershell
 go build -o bin/dkdrive-webdav.exe ./cmd/dkdrive-webdav
 
-$WebDAVHost = '192.168.0.150'
+$WebDAVHost = 'nas.example.com'
 $WebDAVPort = 5006
-$WebDAVUser = 'danhk0612'
-$WebDAVRoot = '/home/'
+$WebDAVUser = 'example-user'
+$WebDAVRoot = '/example-share/'
 
 .\bin\dkdrive-webdav.exe `
     -scheme https `

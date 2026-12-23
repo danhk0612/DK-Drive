@@ -1,0 +1,16 @@
+bin/
+obj/
+TestResults/
+*.user
+*.log
+*.conf
+*.json
+*.key
+*.pem
+*.ppk
+.env*
+cache/
+credentials/
+screenshots/
+*.png
+*.webp

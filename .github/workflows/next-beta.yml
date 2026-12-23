@@ -1,0 +1,49 @@
+name: DK-Drive Windows checks
+
+on:
+  push:
+    paths:
+      - 'next/**'
+      - '.github/workflows/next-beta.yml'
+      - 'internal/prerequisite/winfsp.json'
+  pull_request:
+    paths:
+      - 'next/**'
+      - '.github/workflows/next-beta.yml'
+      - 'internal/prerequisite/winfsp.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  beta:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Prepare verified WinFsp on the disposable runner
+        run: |
+          $runtime = Get-Content internal/prerequisite/winfsp.json -Raw | ConvertFrom-Json
+          $msi = Join-Path $env:RUNNER_TEMP 'winfsp.msi'
+          Invoke-WebRequest -Uri $runtime.url -OutFile $msi -MaximumRetryCount 2 -RetryIntervalSec 10
+          if ((Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash -ne $runtime.sha256) {
+            throw 'WinFsp installer checksum mismatch.'
+          }
+          $process = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart ADDLOCAL=ALL" -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -notin 0, 3010) { throw "WinFsp setup failed ($($process.ExitCode))" }
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\WinFsp\bin\winfsp-msil.dll")) {
+            throw 'WinFsp .NET binding missing.'
+          }
+      - name: Build and verify without mounting a drive
+        run: ./next/scripts/verify-beta.ps1
+      - name: Build and inspect ZIP and MSI without publishing
+        run: ./next/packaging/package.ps1
