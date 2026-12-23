@@ -39,6 +39,12 @@ static class Program
 
 sealed partial class MainWindow : Window
 {
+#if DK_DEVELOPMENT
+    internal const string AppTitle = "DK-Drive · 개발판";
+#else
+    internal static string AppTitle => $"DK-Drive v{typeof(MainWindow).Assembly.GetName().Version!.ToString(3)}";
+#endif
+
     readonly Panel rows = new() { AutoScroll = true, Dock = DockStyle.Fill };
     readonly Panel header = new() { Dock = DockStyle.Top, Height = 33, BackColor = Gray(48) };
     readonly Label empty = Caption("");
@@ -60,11 +66,7 @@ sealed partial class MainWindow : Window
         this.preview = preview;
         profiles = preview ? Profile.Examples() : store.Load();
         if (preview) online.UnionWith(profiles.Where(p => p.Drive is "Z:" or "Y:" or "W:").Select(p => p.Id));
-#if DK_DEVELOPMENT
-        Text = "DK-Drive · 개발판";
-#else
-        Text = "DK-Drive · 베타";
-#endif
+        Text = AppTitle;
         ClientSize = new(805, 433);
         MinimumSize = new(640, 300);
         var bar = new Panel { Dock = DockStyle.Top, Height = 52, TabIndex = 0 };

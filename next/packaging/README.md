@@ -1,17 +1,17 @@
-# DK-Drive v1.0.0-beta.1 패키지
+# DK-Drive v1.0.0 패키지
 
 Windows 11 x64, PowerShell 7 x64, .NET 10 SDK, WinFsp 빌드 참조가 필요하다.
 저장소 루트에서 실행한다. 기존 결과를 보존하려면 새 출력 폴더를 지정한다.
 
 ```powershell
-pwsh -NoProfile -File next/packaging/package.ps1 -OutputDirectory next/obj/beta-package
+pwsh -NoProfile -File next/packaging/package.ps1 -OutputDirectory next/obj/release-package
 ```
 
-기본 출력 폴더도 `next/obj/beta-package`다. 파일이 있으면 덮어쓰지 않는다.
+기본 출력 폴더도 `next/obj/release-package`다. 파일이 있으면 덮어쓰지 않는다.
 중간 파일은 매번 `next/obj/pack-<GUID>` 아래에 분리한다.
 
-- `DK-Drive-v1.0.0-beta.1-win-x64.zip`
-- `DK-Drive-v1.0.0-beta.1-win-x64-setup.msi`
+- `DK-Drive-v1.0.0-win-x64.zip`
+- `DK-Drive-v1.0.0-win-x64-setup.msi`
 - `SHA256SUMS.txt`
 
 ## 구성과 확인
@@ -25,9 +25,9 @@ WinFsp DLL이나 드라이버, .NET 런타임, rclone, 시험 코드와 사용�
 
 Windows 기본 제공 Windows Installer API와 MakeCab으로 현재 사용자용 MSI를 만든다.
 사용자 지정 실행 동작이나 설치 직후 자동 실행은 없다.
-설치 대상은 `%LOCALAPPDATA%\Programs\DK-Drive Beta 1`이며 사용자 시작 메뉴에 바로가기를 등록한다.
+설치 대상은 `%LOCALAPPDATA%\Programs\DK-Drive 1`이며 사용자 시작 메뉴에 `DK-Drive 1` 바로가기를 등록한다.
 기존 v0.9.3 설치 폴더와 앱 설정 폴더는 설치·제거 대상에 넣지 않는다.
-이 설치 정의의 제품 코드는 beta.1 전용이다. 후속 버전에서 제품 코드와 설치 경로, 이전 버전 처리 방식을 검토한다.
+정식판 MSI는 시험판과 별도의 ProductCode, UpgradeCode 및 구성 요소 식별자를 사용한다. 후속 정식판은 같은 UpgradeCode를 유지하고 버전별 설치 및 업그레이드 처리를 검토한다.
 
 ZIP과 MSI에 넣은 원본 CAB를 각각 풀어 모든 파일의 SHA-256을 게시 대상과 대조한다.
 생성한 MSI는 읽기 전용으로 다시 열어 x64 및 권한 플래그, 파일 목록, 작업 순서와 내장 CAB 길이를 검사한다.

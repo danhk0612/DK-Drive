@@ -43,7 +43,13 @@ public class BetaProductTests
     public void ProductExcludesTrialHooks()
     {
         Assert.Equal("DK-Drive-Next", MainWindow.StartupValue);
+        Assert.Equal("DK-Drive v1.0.0", MainWindow.AppTitle);
+        Assert.Equal(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "DK-Drive", "Next"), ProfileStore.Home);
         var assembly = typeof(Profile).Assembly;
+        var version = System.Diagnostics.FileVersionInfo.GetVersionInfo(assembly.Location);
+        Assert.Equal("1.0.0.0", version.FileVersion);
+        Assert.Equal("1.0.0", version.ProductVersion?.Split('+')[0]);
         Assert.Null(assembly.GetType("TrialDrive"));
         Assert.Null(assembly.GetType("Receipts", true)!.GetField("BeforeCommit"));
         Assert.Null(typeof(MountPlan).GetMethod("PrepareLocalStage",

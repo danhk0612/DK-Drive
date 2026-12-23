@@ -1,14 +1,41 @@
 # DK-Drive
 
+**DK-Drive 1.0.0**은 Windows 11 x64에서 SFTP와 WebDAV 저장소를 탐색기 드라이브로 연결하는 프로그램입니다. 제작자는 참빛바다입니다.
+
+[정식판 다운로드](https://github.com/danhk0612/DK-Drive/releases/tag/v1.0.0) · [설치와 복구 안내](next/BETA-GUIDE.md) · [1.0.0 변경 사항](docs/releases/v1.0.0.md) · [라이선스](LICENSE)
+
+## 1.0.0 지원 범위
+
+| 프로토콜 | 지원 기능 |
+|---|---|
+| SFTP | 읽기 전용, PC 편집, 수동 전송, 호환 서버에서 탐색기 저장·이름 변경·이동·삭제·복원 |
+| WebDAV | 읽기 전용, PC로 복사 |
+| FTP·FTPS | 1.0.0에서 지원하지 않습니다. 이 기능이 필요하면 [기존 v0.9.3](https://github.com/danhk0612/DK-Drive/releases/tag/v0.9.3)을 유지하세요. |
+
+새 드라이브는 **읽기 전용**입니다. SFTP 쓰기는 일반 이름 변경 시 기존 대상 덮어쓰기를 거부하고 소유자·그룹·권한을 제공하는 서버에서 사용하세요. PC 저장 후 앱에서 서버 반영 상태도 확인하세요. 같은 폴더를 여러 사람이 동시에 수정하는 용도로는 권장하지 않습니다.
+
+## 1.0.0 시작하기
+
+1. 기존 버전에서 미전송 파일을 먼저 복구하고 연결을 해제한 뒤 트레이에서 종료하세요. 기존 v0.9.3의 설정과 복구 자료는 자동 이관되지 않습니다.
+2. 사용자별 설치용 `DK-Drive-v1.0.0-win-x64-setup.msi` 또는 압축 배포용 `DK-Drive-v1.0.0-win-x64.zip`을 선택하고 같은 릴리스의 `SHA256SUMS.txt`와 대조하세요.
+3. [준비 절차](next/BETA-GUIDE.md#설치와-첫-연결)에 따라 .NET 10 Desktop Runtime x64, WinFsp 2.1, rclone 1.76.1을 별도로 준비하세요. SFTP 연결에는 Windows OpenSSH 클라이언트도 필요합니다.
+4. 설치 후 시작 메뉴에서 **DK-Drive 1**을 실행하거나 ZIP을 새 폴더에 모두 풀고 **DK-Drive.exe**를 실행하세요. **드라이브 추가**에서 계정과 경로를 등록하고 처음에는 읽기 전용으로 연결하세요.
+
+기존판으로 돌아갈 때는 [이전 버전 복귀 절차](next/BETA-GUIDE.md#알려진-제약과-이전-버전-복귀)를 따르세요.
+
+## 기존 v0.9.3 사용 안내
+
+<details>
+<summary>기존판 전용 설치 파일, 기능과 복구 절차 펼치기</summary>
+
 **DK-Drive (Direct Konnect Drive)**는 SFTP, WebDAV, FTP/FTPS 원격 저장소를
 Windows 탐색기에서 일반 드라이브처럼 사용할 수 있게 연결하는 프로그램입니다.
 
-현재 버전은 **0.9.3**, 제작자는 **참빛바다**입니다. Windows 10/11 64비트를
-지원하며, 정식 1.0 전 공개 검증 버전입니다.
+아래 안내는 Windows 10/11 64비트용 **0.9.3**에만 해당합니다.
 
 ## 다운로드와 설치
 
-- [최신 릴리스 다운로드](https://github.com/danhk0612/DK-Drive/releases/latest)
+- [v0.9.3 다운로드](https://github.com/danhk0612/DK-Drive/releases/tag/v0.9.3)
 - 일반 사용자는 `DK-Drive-0.9.3-windows-amd64-setup.exe`를 권장합니다.
 - 설치 없이 사용하려면 `DK-Drive-0.9.3-windows-amd64.zip`을 내려받아 전체 압축을 풉니다.
 
@@ -92,3 +119,5 @@ Windows 탐색기에서 일반 드라이브처럼 사용할 수 있게 연결하
 WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos
 
 [WinFsp 저장소](https://github.com/winfsp/winfsp) · GPLv3 + FLOSS 예외 적용. DK-Drive 자체는 MIT.
+
+</details>

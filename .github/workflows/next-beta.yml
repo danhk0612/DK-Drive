@@ -1,4 +1,4 @@
-name: DK-Drive beta checks
+name: DK-Drive Windows checks
 
 on:
   push:
@@ -34,7 +34,7 @@ jobs:
         run: |
           $runtime = Get-Content internal/prerequisite/winfsp.json -Raw | ConvertFrom-Json
           $msi = Join-Path $env:RUNNER_TEMP 'winfsp.msi'
-          Invoke-WebRequest -Uri $runtime.url -OutFile $msi
+          Invoke-WebRequest -Uri $runtime.url -OutFile $msi -MaximumRetryCount 2 -RetryIntervalSec 10
           if ((Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash -ne $runtime.sha256) {
             throw 'WinFsp installer checksum mismatch.'
           }

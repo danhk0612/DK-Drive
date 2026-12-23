@@ -1,4 +1,4 @@
-# 첫 베타의 Windows 호스트 검사
+# DK-Drive 1.0의 Windows 호스트 검사
 
 저장소 루트에서 Windows x64 PowerShell 7, .NET 10 SDK와 WinFsp .NET 바인딩이 준비된 환경으로 실행한다.
 
@@ -28,4 +28,4 @@
 
 ## CI 범위
 
-[Windows 베타 검사](../../.github/workflows/next-beta.yml)는 일회용 Windows 러너에서 저장소의 [WinFsp 고정 정보](../../internal/prerequisite/winfsp.json)와 SHA-256을 대조해 의존성을 준비한다. 위 호스트 검사와 ZIP·MSI 생성 및 정적 검사를 실행한다. 제품 설치와 공개 릴리스는 실행하지 않는다. 기존 Go 버전의 CI와 배포 절차는 별도다.
+[Windows 정식판 검사](../../.github/workflows/next-beta.yml)는 일회용 Windows 러너에서 저장소의 [WinFsp 고정 정보](../../internal/prerequisite/winfsp.json)와 SHA-256을 대조해 의존성을 준비한다. 위 호스트 검사와 ZIP·MSI 생성 및 정적 검사를 실행한다. 제품 설치와 공개 릴리스는 실행하지 않는다. 기존 Go 버전의 CI와 배포 절차는 별도다.

@@ -16,17 +16,17 @@ function Add-Table([string]$Name, [string]$Columns, [string]$Types, [string]$Key
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $database = Invoke-ComMember $installer OpenDatabase @($Destination, 3)
 $summary = Invoke-ComMember $database SummaryInformation @(12) GetProperty
-foreach ($pair in @(@(1,1252), @(2,'Installation Database'), @(3,'DK-Drive Beta'), @(4,'DK-Drive'),
+foreach ($pair in @(@(1,1252), @(2,'Installation Database'), @(3,'DK-Drive 1'), @(4,'DK-Drive'),
     @(7,'x64;1033'), @(9,([guid]::NewGuid().ToString('B').ToUpperInvariant())), @(14,500), @(15,10), @(18,'DK-Drive'))) {
     Invoke-ComMember $summary Property $pair SetProperty
 }
 Invoke-ComMember $summary Persist
 
-# Fixed product identity for beta.1 only. A new release needs its own product code.
+# ProductCode identifies 1.0.0. UpgradeCode identifies the stable MSI family.
 Add-Table Property 'Property|Value' 's72|l0' Property @(
-    'ProductCode|{CB618F78-51F3-4B6A-975D-7AD36826DD42}',
-    'UpgradeCode|{13669E51-FDC0-4288-B3DF-88628C8B8581}',
-    'ProductName|DK-Drive 1.0.0-beta.1',
+    'ProductCode|{409EAD56-47DD-4B7A-92AD-B7BE49DC75FA}',
+    'UpgradeCode|{6676E992-FC50-4682-A481-D98F92385405}',
+    'ProductName|DK-Drive 1.0.0',
     'Manufacturer|DK-Drive',
     'ProductLanguage|1033',
     'ProductVersion|1.0.0',
@@ -35,17 +35,17 @@ Add-Table Property 'Property|Value' 's72|l0' Property @(
 )
 Add-Table Directory 'Directory|Directory_Parent|DefaultDir' 's72|S72|l255' Directory @(
     'TARGETDIR||SourceDir', 'LocalAppDataFolder|TARGETDIR|.', 'ProgramMenuFolder|TARGETDIR|.',
-    'USERPROGRAMS|LocalAppDataFolder|Programs', 'APPDIR|USERPROGRAMS|DKBETA1~DK-Drive Beta 1'
+    'USERPROGRAMS|LocalAppDataFolder|Programs', 'APPDIR|USERPROGRAMS|DKDRIVE1~DK-Drive 1'
 )
 Add-Table Feature 'Feature|Feature_Parent|Title|Description|Display|Level|Directory_|Attributes' 's38|S38|L64|L255|I2|i2|S72|i2' Feature @(
-    'Main||DK-Drive Beta||1|1|APPDIR|0'
+    'Main||DK-Drive 1||1|1|APPDIR|0'
 )
 Add-Table Component 'Component|ComponentId|Directory_|Attributes|Condition|KeyPath' 's72|S38|s72|i2|S255|S72' Component @(
-    'App|{7FA11BBC-7F68-4186-93CD-E3241DF114E7}|APPDIR|256||AppExe'
+    'App|{1407C92C-0733-42F5-AA31-ABA36EB591F9}|APPDIR|256||AppExe'
 )
 Add-Table FeatureComponents 'Feature_|Component_' 's38|s72' 'Feature_|Component_' @('Main|App')
 Add-Table Shortcut 'Shortcut|Directory_|Name|Component_|Target|Arguments|Description|Hotkey|Icon_|IconIndex|ShowCmd|WkDir' 's72|s72|l128|s72|s72|S255|L255|I2|S72|I2|I2|S72' Shortcut @(
-    'StartMenu|ProgramMenuFolder|DKBETA1~DK-Drive Beta 1|App|Main||DK-Drive Beta||||1|APPDIR'
+    'StartMenu|ProgramMenuFolder|DKDRIVE1~DK-Drive 1|App|Main||DK-Drive 1||||1|APPDIR'
 )
 $sequence = @(
     'CostInitialize||800', 'FileCost||900', 'CostFinalize||1000', 'InstallValidate||1400',

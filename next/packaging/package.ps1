@@ -1,10 +1,10 @@
 #requires -Version 7.0
 [CmdletBinding()]
-param([string]$OutputDirectory = (Join-Path $PSScriptRoot '..\obj\beta-package'))
+param([string]$OutputDirectory = (Join-Path $PSScriptRoot '..\obj\release-package'))
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Use PowerShell 7 x64 on Windows.' }
-$version = '1.0.0-beta.1'
+$version = '1.0.0'
 $base = "DK-Drive-v$version-win-x64"
 $next = (Resolve-Path "$PSScriptRoot\..").Path
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
