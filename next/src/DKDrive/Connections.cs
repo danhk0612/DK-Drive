@@ -6,6 +6,8 @@ sealed partial class MainWindow
 {
     readonly Dictionary<Guid, Mount> mounts = [];
     readonly HashSet<Guid> busy = [];
+    readonly HashSet<Guid> refreshing = [];
+    readonly HashSet<Guid> disconnectAfterRead = [];
     readonly NotifyIcon tray = new();
     readonly System.Windows.Forms.Timer monitor = new() { Interval = 2500 };
     bool quitting, resumePending;
@@ -422,11 +424,13 @@ sealed partial class MainWindow
         async Task RefreshOne(Profile profile, Mount mount, int attempt)
         {
             busy.Add(profile.Id);
+            refreshing.Add(profile.Id);
             if (!automatic && (!notices.TryGetValue(profile.Id, out var previous) || Priority(previous) == 1 || previous is FullWarning or FolderWarning))
                 Notice(profile, "폴더 목록 확인 중");
             try { await RefreshMount(profile, mount, attempt, automatic); }
             finally
             {
+                refreshing.Remove(profile.Id);
                 busy.Remove(profile.Id);
                 Render();
             }
@@ -436,9 +440,10 @@ sealed partial class MainWindow
         {
             // Only this drive must wait for its directory poll to release busy.
             await mount.Polling;
-            if (quitting || mounts.GetValueOrDefault(id) != mount || !mount.Running || busy.Contains(id)) return;
+            if (quitting || mounts.GetValueOrDefault(id) != mount || !mount.Running ||
+                busy.Contains(id) || disconnectAfterRead.Contains(id)) return;
             mount.ResumePending = false;
-            var refresh = RefreshOne(profiles.First(x => x.Id == id), mount, 0);
+            var refresh = mount.Polling = RefreshOne(profiles.First(x => x.Id == id), mount, 0);
             Render();
             await refresh;
         }
@@ -448,10 +453,7 @@ sealed partial class MainWindow
             busy.Add(id);
             try
             {
-                var read = mount.PollOpenDirectories();
-                // Keep the current row and keyboard focus during short polls.
-                if (await Task.WhenAny(read, Task.Delay(250)) != read) Render();
-                await read;
+                await mount.PollOpenDirectories();
                 // Leave retries to the monitor so trust failures take priority.
                 if (mount.TrustFailure != null) mount.PauseRemoteReads();
             }
@@ -468,9 +470,10 @@ sealed partial class MainWindow
         {
             if (!mounts.TryGetValue(id, out var current) || current != mount) continue;
             if (mount.Editing && !mount.Running) continue;
+            if (disconnectAfterRead.Contains(id)) continue;
             if (!automatic && !mount.Polling.IsCompleted)
             {
-                pendingRefreshes.Add(RefreshAfterPoll(id, mount));
+                if (!refreshing.Contains(id)) pendingRefreshes.Add(RefreshAfterPoll(id, mount));
                 continue;
             }
             if (resumed && online.Contains(id)) mount.ResumePending = true;
@@ -511,7 +514,7 @@ sealed partial class MainWindow
                     continue;
                 }
             }
-            pendingRefreshes.Add(RefreshOne(profiles.First(x => x.Id == id), mount, attempt));
+            pendingRefreshes.Add(mount.Polling = RefreshOne(profiles.First(x => x.Id == id), mount, attempt));
         }
         if (pendingRefreshes.Count == 0) return;
         if (pendingRefreshes.Count != polling) Render();
@@ -557,7 +560,11 @@ sealed partial class MainWindow
         if (preview) { status.Text = "미리보기 · 연결하지 않음"; return; }
         if (!automatic && mounts.TryGetValue(p.Id, out var polled) && !polled.Polling.IsCompleted)
         {
-            await polled.Polling;
+            // Do not race Stop against a directory read or turn a second click into a reconnect.
+            if (!disconnectAfterRead.Add(p.Id)) return;
+            Render();
+            try { await polled.Polling; }
+            finally { disconnectAfterRead.Remove(p.Id); }
             if (mounts.GetValueOrDefault(p.Id) != polled) return;
         }
         if (quitting || busy.Contains(p.Id)) return;
@@ -721,14 +728,21 @@ sealed partial class MainWindow
             Notice(p, "연결 중");
             var connection = p;
             bool editPc = !p.LocalReadOnly && (!recoveryHold || resume != null);
-            if (editPc) connection = p with { Name = "", ReadOnly = true };
+            if (editPc)
+            {
+                p = Performance.UpgradeOverlayPreset(p);
+                connection = p with { Name = "", ReadOnly = true };
+            }
             else if (recoveryHold) connection = MountPlan.RecoveryView(p);
+            bool streamReads = Performance.StreamReadOnly(p, recoveryHold);
             var cmd = await plan.Prepare(connection, secret);
+            MountPlan.KeepReadSession(cmd, connection, recoveryHold);
             var session = new Mount();
             try
             {
                 if (editPc) await session.StartPc(plan, p, cmd, secret, resume,
                     explorerWrites: p.AllowExplorerWrites(explorerWrites, automatic, checkKey, recoveryHold || resume != null));
+                else if (streamReads) await session.StartPc(plan, p with { DirTime = 5 }, cmd, secret, streamReads: true);
                 else await session.Start(cmd, p.Drive);
             }
             catch

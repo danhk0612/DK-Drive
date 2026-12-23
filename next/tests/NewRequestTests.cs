@@ -4,6 +4,168 @@ using Xunit;
 
 public class NewRequestTests
 {
+    [Fact]
+    public async Task ConcurrentScratchChecksRequireEveryAbsence()
+    {
+        var pending = new Dictionary<string, TaskCompletionSource<bool>>();
+        Task<bool> Exists(string path, CancellationToken token)
+        {
+            var reply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            pending.Add(path, reply);
+            return reply.Task;
+        }
+        var result = NewFileObservation.CheckPaths("/p", "/target", Exists, default);
+        Assert.Equal(5, pending.Count);
+        pending["/target"].SetResult(true);
+        pending["/p.upload"].SetResult(false);
+        pending["/p.b"].SetResult(true);
+        pending["/p.a"].SetResult(false);
+        Assert.False(result.IsCompleted);
+        pending["/p.original"].SetResult(false);
+        Assert.False(await result);
+        Assert.False(await NewFileObservation.CheckPaths("/p", "/target", (_, _) => Task.FromResult(false), default));
+        Assert.True(await NewFileObservation.CheckPaths("/p", "/target", (name, _) => Task.FromResult(name == "/target"), default));
+        await Assert.ThrowsAsync<IOException>(() => NewFileObservation.CheckPaths("/p", "/target",
+            (name, _) => name == "/p.a" ? throw new IOException() : Task.FromResult(false), default));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            NewFileObservation.CheckPaths("/p", "/target", Exists, new CancellationToken(true)));
+    }
+
+    [Fact]
+    public async Task ProbeNamesMustBothBeFreeBeforeCreation()
+    {
+        var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var result = NewFileObservation.CheckPaths("/p", null,
+            (name, _) => name == "/p.a" ? throw new IOException() : pending.Task, default);
+        Assert.False(result.IsCompleted);
+        pending.SetResult(false);
+        await Assert.ThrowsAsync<IOException>(() => result);
+        foreach (var occupied in new[] { "/p.a", "/p.b", "" })
+            Assert.Equal(occupied == "", await NewFileObservation.CheckPaths("/p", null,
+                (name, _) => Task.FromResult(name == occupied), default));
+    }
+
+    [Fact]
+    public async Task ParentRecheckIsBoundedAndDrainedAfterListing()
+    {
+        var sequence = new List<string>();
+        Assert.False(SftpCreate.CheckDirectory("/a/b", path => { sequence.Add(path); return true; },
+            () => { sequence.Add("list"); return true; },
+            paths => { sequence.AddRange(paths); return false; }));
+        Assert.Equal(new[] { "/a", "/a/b", "list", "/a", "/a/b" }, sequence);
+        Assert.False(SftpCreate.CheckDirectory("/a/b", path => path != "/a",
+            () => throw new IOException(), _ => throw new IOException()));
+
+        string[] parents = ["/a", "/a/b", "/a/b/c", "/a/b/c/d", "/a/b/c/d/e"];
+        var pending = new Dictionary<string, TaskCompletionSource<bool>>();
+        var check = SftpCreate.RecheckParents(parents, (path, _) =>
+        {
+            var reply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            pending.Add(path, reply);
+            return reply.Task;
+        }, default);
+        Assert.Equal(4, pending.Count);
+        foreach (var path in parents.Take(3)) pending[path].SetResult(path != "/a/b");
+        Assert.False(check.IsCompleted);
+        pending[parents[3]].SetResult(true);
+        Assert.False(await check);
+        Assert.Equal(4, pending.Count);
+        Assert.True(await SftpCreate.RecheckParents(parents, (_, _) => Task.FromResult(true), default));
+        var last = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failed = SftpCreate.RecheckParents(parents,
+            (path, _) => path == "/a" ? throw new IOException() : last.Task, default);
+        Assert.False(failed.IsCompleted);
+        last.SetResult(true);
+        await Assert.ThrowsAsync<IOException>(() => failed);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            SftpCreate.RecheckParents(parents, (_, _) => throw new IOException(), new CancellationToken(true)));
+    }
+
+    [Fact]
+    public void UploadListingChecksBothNames()
+    {
+        static SftpCreate.NameState Check(params string[] names) =>
+            SftpCreate.InspectNames(names, ".upload", missingLeaf: "file.txt");
+        Assert.Equal(SftpCreate.NameState.Exact, Check(".upload", "other"));
+        Assert.Equal(SftpCreate.NameState.Missing, Check("other"));
+        Assert.Equal(SftpCreate.NameState.Conflict, Check(".upload", ".UPLOAD"));
+        foreach (var name in new[] { "file.txt", "FILE.txt", "file.txt. " })
+        {
+            Assert.Equal(SftpCreate.NameState.Conflict, Check(name, ".upload"));
+            Assert.Equal(SftpCreate.NameState.Conflict, Check(".upload", name));
+        }
+    }
+
+    [Fact]
+    public void BatchSeparatesSessionsAndExpiresAtFileLimit()
+    {
+        using var batch = new NewFileObservation.Batch();
+        Assert.NotSame(batch.Writer, batch.Reader);
+        Assert.NotSame(batch.Reader, batch.Verifier);
+        Assert.NotSame(batch.Writer, batch.Verifier);
+        batch.BeginFile();
+        var owner = new Profile();
+        batch.Writer.Owner = batch.Reader.Owner = batch.Verifier.Owner = owner;
+        for (int i = 1; i < 64; i++) batch.BeginFile();
+        Assert.Same(owner, batch.Reader.Owner);
+        batch.BeginFile();
+        Assert.Null(batch.Writer.Owner);
+        Assert.Null(batch.Reader.Owner);
+        Assert.Null(batch.Verifier.Owner);
+        batch.Writer.Owner = owner;
+        batch.Reset();
+        Assert.Null(batch.Writer.Owner);
+    }
+
+    [Fact]
+    public void TransferScanKeepsEverySourceAndDestinationConflict()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            const string source = @"자료\a.txt", destination = @"자료\b.txt";
+            const string dirty = """{"Size":1,"Dirty":true,"Rs":[{"Pos":0,"Size":1}]}""";
+            void Write(string relative, string text = "a")
+            {
+                string path = Path.Combine(root.FullName, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, text);
+            }
+            Write("current/stage/자료/a.txt");
+            Write("current/vfs/stage1/자료/a.txt");
+            Write("current/vfsMeta/stage1/자료/a.txt", dirty.Replace("true", "false"));
+            Write("current/vfs/session/자료/B.txt");
+            Write("current/vfsMeta/session/자료/B.txt", dirty);
+            // Different spellings in the two trees remain separate, unresolved candidates.
+            Write("previous/vfs/session/자료/a.txt");
+            Write("previous/vfsMeta/session/자료/A.txt", dirty);
+            root.CreateSubdirectory("previous/stage/자료/B.txt");
+            Write("previous/stage/other/a.txt");
+            Write("current/vfs/session/other/b.txt");
+            Write("current/vfsMeta/session/other/b.txt", dirty);
+            for (int i = 0; i < 256; i++) Write($"current/stage/자료/{i}.txt");
+
+            var all = PendingCache.Inspect(root.FullName);
+            var matches = PendingCache.InspectForTransfer(root.FullName, source, destination, default);
+            Assert.Equal(5, matches.Count);
+            Assert.Equal(2, matches.Count(item => item.Complete));
+            Assert.Single(matches, item => item.EmptyFolder);
+            var expected = all.Where(item => item.Name.Equals(source, StringComparison.OrdinalIgnoreCase) ||
+                item.Name.Equals(destination, StringComparison.OrdinalIgnoreCase));
+            foreach (var item in expected)
+            {
+                var actual = Assert.Single(matches, match => match.PathOnDisk == item.PathOnDisk);
+                Assert.Equal(item.InspectedHash, actual.InspectedHash);
+                Assert.Equal(item, actual with { InspectedHash = item.InspectedHash });
+            }
+            Assert.Equal(3, PendingCache.InspectForTransfer(root.FullName, source, source, default).Count);
+            Assert.Equal(all.Count, PendingCache.CountPending(root.FullName));
+            Assert.Throws<OperationCanceledException>(() =>
+                PendingCache.InspectForTransfer(root.FullName, source, destination, new(true)));
+        }
+        finally { root.Delete(true); }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

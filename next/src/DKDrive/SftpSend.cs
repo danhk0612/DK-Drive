@@ -15,12 +15,13 @@ internal static class SftpSend
         CancellationToken token) => Send(plan, profile, secret, item, item.Name, token, true);
 
     internal static bool SendClosed(MountPlan plan, Profile profile, string secret, RecoveryItem item,
-        ServerIdentity mountPin, CancellationToken token, Action<Guid> confirmed) =>
-        Send(plan, profile, secret, item, item.Name, token, item.Receipt!.Baseline != null, mountPin, confirmed);
+        ServerIdentity mountPin, CancellationToken token, Action<Guid> confirmed, NewFileObservation.Batch batch) =>
+        Send(plan, profile, secret, item, item.Name, token, item.Receipt!.Baseline != null, mountPin, confirmed,
+            item.Receipt.Baseline == null ? batch : null);
 
     static bool Send(MountPlan plan, Profile profile, string secret, RecoveryItem item,
         string destination, CancellationToken token, bool replace, ServerIdentity? mountPin = null,
-        Action<Guid>? confirmed = null)
+        Action<Guid>? confirmed = null, NewFileObservation.Batch? batch = null)
     {
         if (SftpCreate.Reserved(item.Name) || SftpCreate.Reserved(destination))
             throw new SftpCreate.Rejected("DK-Drive 내부 파일은 전송하거나 교체할 수 없습니다.");
@@ -95,7 +96,11 @@ internal static class SftpSend
                 }
             }
             using var prepared = PrepareUpload(out var access);
-            bool UploadIntact() => SftpEditBase.Matches(writer, upload, entry.Digest, access, token);
+            // For new files the post-hash upload listing also checks destination aliases.
+            // Keep the direct existence probe and the fresh listing immediately before rename.
+            bool UploadIntact() => SftpEditBase.Matches(writer, upload, entry.Digest, access, token,
+                missingSibling: replace ? null : target);
+            bool DestinationFree() => replace ? Available() : !writer.Exists(target);
             void Rename(string from, string to)
             {
                 // After moving the original, complete the guarded publication even if
@@ -106,20 +111,20 @@ internal static class SftpSend
                 if (from == target) token = CancellationToken.None;
             }
             if (!SftpReplacement.TryPublishNames(target, upload, prefix + ".original", replace, writer.Exists,
-                OriginalIntact, UploadIntact, Rename, null, null, Available)) return false;
+                OriginalIntact, UploadIntact, Rename, null, null, DestinationFree)) return false;
             var selected = new NewFileRequest.Result(destination, entry.Id, SftpCreate.Confirmation.Unverified)
                 { Replacement = replace };
-            var result = store.Query(selected, secret, token);
+            var result = store.Query(selected, secret, token, batch?.Reader);
             if (result.Status != SftpCreate.Confirmation.Confirmed) return false;
             if (mountPin == null) return true;
             // Finish rechecks this exact request over a separate connection. Release
             // the two handles it must archive, keeping the local edit locked.
             prepared.Dispose();
             request.Dispose();
-            if (!store.Finish(result, secret, token)) return false;
+            if (!store.Finish(result, secret, token, batch?.Verifier)) return false;
             confirmed?.Invoke(entry.Id);
             return true;
-        }, token);
+        }, token, batch?.Writer);
     }
 
     static readonly Lock probeCleanup = new();
@@ -141,7 +146,7 @@ internal static class SftpSend
             input.ReadExactly(bytes);
             return bytes.SequenceEqual(expected) && input.ReadByte() < 0;
         }
-        if (client.Exists(first) || client.Exists(second)) return false;
+        if (!NewFileObservation.CheckPaths(client, scratch, null, token)) return false;
         token.ThrowIfCancellationRequested();
         using (var a = client.Open(first, FileMode.CreateNew, FileAccess.Write)) a.Write(one);
         using (var b = client.Open(second, FileMode.CreateNew, FileAccess.Write)) b.Write(two);

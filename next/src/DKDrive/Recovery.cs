@@ -697,15 +697,29 @@ sealed class PendingCache(List<RecoveryItem> items) : IOException("미전송 파
         return pending;
     }
 
+    // Preserve cross-target conflicts and reparse checks. Only the selected names
+    // need VFS pairing, metadata reads and content verification during a transfer.
+    internal static List<RecoveryItem> InspectForTransfer(string profileRoot, string source, string destination,
+        CancellationToken cancellation)
+    {
+        var pending = new List<RecoveryItem>();
+        InspectCore(profileRoot, pending, cancellation: cancellation, sourceName: source, destinationName: destination);
+        return pending;
+    }
+
     // Neither shortcut produces items that can authorize recovery or transfer.
     internal static int CountPending(string profileRoot) => InspectCore(profileRoot, null);
     internal static bool HasPending(string profileRoot) => InspectCore(profileRoot, null, firstOnly: true) != 0;
 
     static int InspectCore(string profileRoot, List<RecoveryItem>? pending, bool firstOnly = false,
-        CancellationToken cancellation = default, Action? unavailable = null)
+        CancellationToken cancellation = default, Action? unavailable = null,
+        string? sourceName = null, string? destinationName = null)
     {
         cancellation.ThrowIfCancellationRequested();
         if (!HasProfileCache(profileRoot)) return 0;
+        bool Selected(ReadOnlySpan<char> name) => sourceName == null ||
+            name.Equals(sourceName, StringComparison.OrdinalIgnoreCase) ||
+            name.Equals(destinationName, StringComparison.OrdinalIgnoreCase);
         var cacheRoot = Path.GetDirectoryName(Path.GetFullPath(profileRoot))!;
         int count = 0;
         void Add(RecoveryItem item)
@@ -741,23 +755,33 @@ sealed class PendingCache(List<RecoveryItem> items) : IOException("미전송 파
             var meta = Path.Combine(target, "vfsMeta");
             var stage = Path.Combine(target, "stage");
             var staged = new Dictionary<string, string>(StringComparer.Ordinal);
-            void HoldFolder(string path) =>
-                Add(new(path, Path.GetRelativePath(stage, path), false, "빈 폴더 · 서버 미전송") { EmptyFolder = true });
+            void HoldFolder(string path)
+            {
+                var name = Path.GetRelativePath(stage, path);
+                if (Selected(name)) Add(new(path, name, false, "빈 폴더 · 서버 미전송") { EmptyFolder = true });
+            }
             foreach (var file in CacheFiles(stage, cancellation, HoldFolder))
             {
                 // Matched and unmatched stage files both block unattended login.
                 if (firstOnly) return true;
-                staged.Add(Path.GetRelativePath(stage, file), file);
+                var name = Path.GetRelativePath(stage, file);
+                if (Selected(name)) staged.Add(name, file);
             }
             // Windows can open a differently cased sibling in the other tree.
             // Pair only the exact names observed in both directory listings.
             var paths = new Dictionary<string, (string? Data, string? Meta)>(StringComparer.Ordinal);
+            static int RemoteNameStart(string rel) =>
+                rel.IndexOf(Path.DirectorySeparatorChar) + 1;
             foreach (var file in CacheFiles(data, cancellation))
-                paths.Add(Path.GetRelativePath(data, file), (file, null));
+            {
+                string rel = Path.GetRelativePath(data, file);
+                if (sourceName == null || Selected(rel.AsSpan(RemoteNameStart(rel)))) paths.Add(rel, (file, null));
+            }
             int unmatched = paths.Count;
             foreach (var file in CacheFiles(meta, cancellation))
             {
                 string rel = Path.GetRelativePath(meta, file);
+                if (sourceName != null && !Selected(rel.AsSpan(RemoteNameStart(rel)))) continue;
                 var pair = paths.GetValueOrDefault(rel);
                 // Automatic login needs only a veto. Never use this shortcut for counts or recovery.
                 if (firstOnly && pair.Data == null) return true;
@@ -765,7 +789,6 @@ sealed class PendingCache(List<RecoveryItem> items) : IOException("미전송 파
                 paths[rel] = (pair.Data, file);
             }
             if (firstOnly && unmatched != 0) return true;
-            static string FileNameInRemote(string rel) => rel[(rel.IndexOf(Path.DirectorySeparatorChar) + 1)..];
             // An earlier match removes the stage before later sessions (possibly locked) are inspected.
             Dictionary<string, string>? lastStage = null;
             if (pending == null && staged.Count > 0)
@@ -774,7 +797,7 @@ sealed class PendingCache(List<RecoveryItem> items) : IOException("미전송 파
                 foreach (string rel in paths.Keys)
                 {
                     if (!rel.StartsWith("stage", StringComparison.OrdinalIgnoreCase)) continue;
-                    string name = FileNameInRemote(rel);
+                    string name = rel[RemoteNameStart(rel)..];
                     if (staged.ContainsKey(name)) lastStage[name] = rel;
                 }
             }
@@ -782,7 +805,7 @@ sealed class PendingCache(List<RecoveryItem> items) : IOException("미전송 파
             {
                 cancellation.ThrowIfCancellationRequested();
                 if (firstOnly && count != 0) return true;
-                string name = FileNameInRemote(rel);
+                string name = rel[RemoteNameStart(rel)..];
                 if (pair.Data == null || pair.Meta == null)
                 {
                     Add(new(pair.Data ?? pair.Meta!, name, false, "캐시 상태 미확인"));

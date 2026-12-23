@@ -324,9 +324,10 @@ public class WindowsTests
                 ComboBox Choice(string name) => fields.OfType<ComboBox>().Single(c => c.AccessibleName == name);
                 Assert.NotEmpty(Choice("드라이브").Text);
                 Choice("프로토콜").SelectedItem = protocol;
+                if (protocol == "SFTP") Choice("SFTP 파일 작업").SelectedItem = "읽기 전용";
                 Assert.Equal("일반 NAS", Choice("추천 설정").Text);
                 Choice("추천 설정").SelectedItem = usage;
-                var expected = Performance.For(protocol, usage);
+                var expected = Performance.Recommended(protocol, usage, false);
                 var guidance = usage switch
                 {
                     "개발 작업" => "소스 파일용 · 버퍼 16 MiB",
@@ -415,7 +416,7 @@ public class WindowsTests
                     Assert.Equal(original, numbers.Select(n => n.Value));
                     string other = protocol == "SFTP" ? "WebDAV" : "SFTP";
                     type.SelectedItem = other;
-                    CheckPrompt(usage, Performance.For(other, usage));
+                    CheckPrompt(usage, Performance.Recommended(other, usage, false));
                     Assert.Equal(protocol, type.Text);
                     Assert.Equal("사용자 지정", preset.Text);
                     Assert.Equal(original, numbers.Select(n => n.Value));
@@ -468,7 +469,7 @@ public class WindowsTests
                     Assert.Equal(value, cmd.ArgumentList[index + 1]);
                 }
                 Option("--contimeout", expected.Timeout + "s");
-                Option("--dir-cache-time", expected.DirTime + "s");
+                Option("--dir-cache-time", protocol == "SFTP" && usage == "일반 NAS" && !custom ? "0s" : expected.DirTime + "s");
                 if (protocol == "SFTP" && usage == "일반 NAS" && !custom)
                 {
                     Option("--sftp-idle-timeout", "120s");
@@ -479,7 +480,7 @@ public class WindowsTests
                     Assert.DoesNotContain("--sftp-idle-timeout", plan.Build(saved with { SftpRequests = 7 }, "").ArgumentList);
                     foreach (var countBefore in new[] { 0, 4 })
                     {
-                        var prior = saved with { BufferMB = 32, SftpRequests = countBefore };
+                        var prior = saved with { BufferMB = 32, SftpRequests = countBefore, DirTime = 0 };
                         var old = plan.Build(prior, "").ArgumentList;
                         Assert.Contains("--sftp-idle-timeout", old);
                         Assert.Equal("32M", old[old.IndexOf("--buffer-size") + 1]);
@@ -840,6 +841,8 @@ public class WindowsTests
                     var summary = Field<Label>("status");
                     refresh.PerformClick();
                     string checking = summary.Text;
+                    Assert.Equal("연결 끊기", OtherAction().Text);
+                    Assert.True(OtherAction().Enabled);
                     for (int i = 0; i < 200 && busy.Count > 0; i++) await Task.Delay(50);
                     Assert.Empty(busy);
                     Assert.Same(OtherAction(), main.ActiveControl);
@@ -863,6 +866,18 @@ public class WindowsTests
                     Assert.Empty(busy);
                     Assert.Contains(other.Drive + " 복구 보류 · 읽기 전용 연결", summary.Text);
                     review.Remove(other.Id);
+                    refresh.PerformClick();
+                    Assert.Contains(other.Id, busy);
+                    Assert.True(OtherAction().Enabled);
+                    OtherAction().PerformClick();
+                    Assert.Equal("해제 중", OtherAction().Text);
+                    Assert.False(OtherAction().Enabled);
+                    for (int i = 0; i < 200 && (busy.Count != 0 || mounts.ContainsKey(other.Id)); i++) await Task.Delay(50);
+                    Assert.DoesNotContain(other.Id, mounts.Keys);
+                    Assert.Contains(p.Id, online);
+                    OtherAction().PerformClick();
+                    for (int i = 0; i < 200 && !online.Contains(other.Id); i++) await Task.Delay(50);
+                    Assert.Contains(other.Id, online);
                     stopServer();
                     try
                     {
@@ -871,7 +886,7 @@ public class WindowsTests
                         var label = All(main).OfType<Button>().Single(b => b.Name == p.Drive).Text;
                         for (int i = 0; i < 200 && busy.Count > 0; i++) await Task.Delay(100);
                         Assert.True(concurrent, "정상 드라이브가 중단된 서버의 응답을 기다렸습니다.");
-                        Assert.Equal("확인 중", label);
+                        Assert.Equal("연결 끊기", label);
                         Assert.Contains(other.Id, online);
                         Assert.StartsWith("폴더 목록 갱신", Field<Dictionary<Guid, string>>("notices")[other.Id]);
                         Assert.Contains("서버 응답 미확인", summary.Text);
@@ -1632,6 +1647,7 @@ public class WindowsTests
                 editor.Show(main);
                 Application.DoEvents();
                 var fields = All(editor).ToArray();
+                fields.OfType<ComboBox>().Single(c => c.AccessibleName == "SFTP 파일 작업").SelectedItem = "읽기 전용";
                 var auto = fields.OfType<CheckBox>().Single(c => c.Text.Contains("자동 연결"));
                 var remember = fields.OfType<CheckBox>().Single(c => c.Text == "저장");
                 var password = fields.OfType<TextBox>().Single(c => c.UseSystemPasswordChar);
@@ -1654,7 +1670,7 @@ public class WindowsTests
                 var dirTime = fields.OfType<NumericUpDown>().Single(n => n.AccessibleName == "폴더 정보 유지 (초)");
                 var requests = fields.OfType<NumericUpDown>().Single(n => n.AccessibleName == "파일당 요청 (개)");
                 Assert.Equal(1, requests.Value);
-                Assert.Equal(0, dirTime.Value);
+                Assert.Equal(5, dirTime.Value);
                 usage.SelectedItem = "개발 작업";
                 Assert.Equal(2, requests.Value);
                 requests.Value = 0;
@@ -1781,6 +1797,7 @@ public class WindowsTests
                     normal.BeginInvoke(() =>
                     {
                         var form = Application.OpenForms.OfType<Editor>().Single();
+                        All(form).OfType<ComboBox>().Single(c => c.AccessibleName == "SFTP 파일 작업").SelectedItem = "읽기 전용";
                         var inputs = All(form).OfType<TextBox>().ToList();
                         inputs.Single(t => t.AccessibleName == "이름").Text = "프로필 시험";
                         inputs.Single(t => t.AccessibleName == "주소").Text = "localhost";
@@ -1792,7 +1809,8 @@ public class WindowsTests
                     var saved = Assert.Single(storage.Load());
                     Assert.Empty(saved.Secret);
                     Assert.Equal("일반 NAS", saved.Usage);
-                    Assert.Equal(Performance.For("SFTP", saved.Usage), Performance.From(saved));
+                    Assert.True(saved.LocalReadOnly);
+                    Assert.Equal(Performance.Recommended("SFTP", saved.Usage, false), Performance.From(saved));
                     Assert.Equal("프로필 시험", saved.Name);
                     normal.Close();
                     Assert.False(normal.Visible);

@@ -18,13 +18,14 @@ internal sealed record SftpEditBase(string TargetHash, string Digest, string Fin
         Digest.All(Uri.IsHexDigit);
 
     internal static bool Matches(SftpClient client, string path, string digest,
-        NewFileRequest.Permissions access, CancellationToken token)
+        NewFileRequest.Permissions access, CancellationToken token, string? missingSibling = null)
     {
         if (!SftpCreate.CheckName(client, path, true, token) ||
             NewFileObservation.ReadAccess(client, path) != access) return false;
         using var file = client.OpenRead(path);
         return Convert.ToHexString(RecoveryItem.ReviewHash(file, token)) == digest &&
-            NewFileObservation.ReadAccess(client, path) == access && SftpCreate.CheckName(client, path, true, token);
+            NewFileObservation.ReadAccess(client, path) == access &&
+            SftpCreate.InspectName(client, path, token, missingSibling) == SftpCreate.NameState.Exact;
     }
 
     internal static SftpEditBase? TryCapture(MountPlan plan, Profile profile, string secret, ServerIdentity pin,

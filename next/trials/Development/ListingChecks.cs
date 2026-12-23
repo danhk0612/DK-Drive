@@ -192,6 +192,15 @@ internal static class ListingChecks
         }
         try
         {
+            int lastIndex = count - 1;
+            if (fs.GetDirInfoByName(root, directory, names[lastIndex].ToUpperInvariant(), out var actual, out var info) != 0 ||
+                actual != names[lastIndex] || info.FileSize != (ulong)Size(lastIndex) || info.LastWriteTime == 0)
+                throw new IOException("single entry mismatch");
+            foreach (string missing in new[] { "desktop.ini", @"..\other", ".", "*", names[0] + " " })
+                if (fs.GetDirInfoByName(root, directory, missing, out _, out _) == 0)
+                    throw new IOException("unexpected single entry");
+            if (fs.ListingBuilds != 0 || fs.MetadataRequests != 1)
+                throw new IOException("single entry built a listing or repeated a request");
             Enumerate();
             Enumerate(count / 2);
             Refresh();

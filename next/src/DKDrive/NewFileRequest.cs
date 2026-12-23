@@ -106,7 +106,7 @@ internal sealed class NewFileRequest(MountPlan plan, Profile profile)
         {
             // Only hash the selected edit. Other staged files may be large or locked.
             var root = plan.WriteRoot(profile);
-            var staged = PendingCache.Inspect(root, token).Where(x =>
+            var staged = PendingCache.InspectForTransfer(root, item.Name, destination, token).Where(x =>
                 x.PathOnDisk.StartsWith(state + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
             var matches = staged.Where(x => string.Equals(x.Name, item.Name, StringComparison.OrdinalIgnoreCase))
                 .Take(2).ToArray();
@@ -248,17 +248,19 @@ internal sealed class NewFileRequest(MountPlan plan, Profile profile)
     internal IEnumerable<Result> Review(Func<Entry, Permissions, SftpCreate.Confirmation> observe) =>
         Slots().Select(slot => Inspect(slot, observe));
 
-    internal Result Query(Result selected, string secret, CancellationToken token)
+    internal Result Query(Result selected, string secret, CancellationToken token,
+        NewFileObservation.Session? session = null)
     {
         token.ThrowIfCancellationRequested();
         if (selected.Name == null || selected.Id == null) return selected with { Status = SftpCreate.Confirmation.Unverified };
         return Inspect(Slot(selected.Name), (entry, access) =>
-            NewFileObservation.Query(plan, profile, secret, entry, access, token), selected, token);
+            NewFileObservation.Query(plan, profile, secret, entry, access, token, session: session), selected, token);
     }
 
-    internal bool Finish(Result selected, string secret, CancellationToken token) =>
+    internal bool Finish(Result selected, string secret, CancellationToken token,
+        NewFileObservation.Session? session = null) =>
         FinishVerified(selected, (entry, access) =>
-            NewFileObservation.Query(plan, profile, secret, entry, access, token), token);
+            NewFileObservation.Query(plan, profile, secret, entry, access, token, session: session), token);
 
     internal Result Restore(Result selected, string secret, CancellationToken token)
     {

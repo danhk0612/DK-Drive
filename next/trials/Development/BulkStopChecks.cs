@@ -10,7 +10,7 @@ internal static class BulkStopChecks
 
     internal static void Run()
     {
-        foreach (var mode in new[] { "seal", "queue", "order", "unsupported", "delete", "delete-after-cleanup", "delete-during-seal", "delete-refused", "late-delete" })
+        foreach (var mode in new[] { "seal", "queue", "order", "unsupported", "delete", "delete-after-cleanup", "delete-during-seal", "delete-refused", "late-delete", "trim-stop" })
         {
             var root = Directory.CreateTempSubdirectory("dk-bulk-");
             try { Verify(root.FullName, mode); }
@@ -42,8 +42,12 @@ internal static class BulkStopChecks
         {
             ReportChanges = _ => { },
             CacheLimit = 1 << 20,
+            Retention = mode == "trim-stop" ? new VerifiedRetention(plan, p)
+            {
+                UtcNow = () => { Stall(); return DateTime.UtcNow; }
+            } : null,
             PrepareMove = (_, _, _, _) => throw new IOException("unexpected move"),
-            Publish = (name, digest, token) =>
+            Publish = (name, digest, token, _) =>
             {
                 sent.Add(name);
                 if (sent.Count == 1 && mode is "queue" or "order" or "late-delete" or "unsupported")
@@ -54,7 +58,7 @@ internal static class BulkStopChecks
                     if (mode == "unsupported")
                         throw new SftpCreate.Rejected("missing permissions") { StopAutomaticWrites = true };
                 }
-                return false;
+                return mode == "trim-stop";
             }
         };
         fs.CountExistingCopies(Area("reads"), Area("preview"));
@@ -78,6 +82,23 @@ internal static class BulkStopChecks
             return true;
         }
         void Idle() => Check(SpinWait.SpinUntil(() => !fs.WaitingForClose, 5000), "still waiting");
+        if (mode == "trim-stop")
+        {
+            Save(path);
+            try
+            {
+                Check(blocked.Wait(5000) && sent.Count == 1, "post-transfer maintenance not reached");
+                var elapsed = Stopwatch.StartNew();
+                Check(!fs.BeginStop() && elapsed.ElapsedMilliseconds < 2000, "long maintenance did not defer detach");
+                var finish = new Thread(() => { Thread.Sleep(40); resume.Set(); });
+                finish.Start();
+                try { Check(fs.BeginStop(), "brief maintenance blocked detach"); }
+                finally { finish.Join(); }
+            }
+            finally { resume.Set(); }
+            fs.ReleaseReads();
+            return;
+        }
         var (node, file) = Create(path);
         if (mode is "seal" or "delete-during-seal")
         {

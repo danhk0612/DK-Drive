@@ -5,6 +5,12 @@ internal static class WatchChecks
 {
     public static void Run()
     {
+        foreach (int seconds in new[] { 0, 5 })
+        {
+            var temp = Directory.CreateTempSubdirectory("dk-nav-");
+            try { CheckNavigation(temp, seconds); }
+            finally { temp.Delete(true); }
+        }
         foreach (int lifetime in new[] { 0, 120 })
         {
             var temp = Directory.CreateTempSubdirectory("dk-watch-");
@@ -23,6 +29,58 @@ internal static class WatchChecks
         var tree = Directory.CreateTempSubdirectory("dk-watch-tree-");
         try { CheckTree(tree); }
         finally { tree.Delete(true); }
+    }
+
+    static void CheckNavigation(DirectoryInfo temp, int seconds)
+    {
+        var profile = new Profile { DirTime = seconds };
+        int calls = 0, revision = 1;
+        bool removed = false;
+        Entry[] List(string dir)
+        {
+            calls++;
+            return dir switch
+            {
+                "" => [new("sub", true, 0)],
+                "sub" => removed ? [] : [new("a", true, 0), new("b", true, 0)],
+                @"sub\a" or @"sub\b" => [new("item", false, revision)],
+                _ => throw new IOException("unexpected folder")
+            };
+        }
+        var fs = new PcDrive.EditVolume(temp.CreateSubdirectory("stage").FullName,
+            temp.CreateSubdirectory("history").FullName, new Receipts(temp.FullName, profile.Id), List,
+            (_, _, _) => throw new IOException("listing read file contents"), profile)
+            { ReportChanges = _ => { } };
+        void Visit(string path)
+        {
+            Check(fs.Open(path, 0, 1, out var node, out var file, out _, out _) == 0, "folder open");
+            try
+            {
+                object cursor = null;
+                int sorted = fs.ListingBuilds;
+                Check(fs.GetDirInfoByName(node, file, "ITEM", out var exact, out var hit) == 0 &&
+                    exact == "item" && hit.FileSize == (ulong)revision, "exact lookup mismatch");
+                Check(fs.GetDirInfoByName(node, file, "desktop.ini", out _, out _) != 0 &&
+                    fs.ListingBuilds == sorted, "missing entry sorted siblings");
+                Check(fs.ReadDirectoryEntry(node, file, "*", null, ref cursor, out var name, out var info)
+                    && name == "item" && info.FileSize == (ulong)revision, "listing mismatch");
+            }
+            finally { fs.Close(node, file); }
+        }
+        for (int i = 0; i < 6; i++) { Visit(@"\sub\a"); Visit(@"\sub\b"); }
+        Check(seconds == 0 ? calls >= 36 : calls == 4, "wrong navigation request count");
+        Console.WriteLine($"PASS 12 folder visits, seconds={seconds}, listing requests={calls}");
+        revision++;
+        fs.RefreshListing();
+        Visit(@"\sub\a");
+        Check(fs.Open(@"\sub\a", 0, 1, out var parent, out var handle, out _, out _) == 0, "parent open");
+        removed = true;
+        fs.RefreshListing();
+        try
+        {
+            Check(fs.GetDirInfoByName(parent, handle, "item", out _, out _) != 0, "stale child");
+        }
+        finally { fs.Close(parent, handle); }
     }
 
     public static void Repeat(int rounds)

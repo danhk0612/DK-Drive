@@ -5,7 +5,8 @@ namespace DKDrive;
 internal static class ExplorerSave
 {
     internal static bool Publish(MountPlan plan, Profile profile, string secret, ServerIdentity pin,
-        string name, byte[] digest, VerifiedRetention retention, CancellationToken token)
+        string name, byte[] digest, VerifiedRetention retention, CancellationToken token,
+        NewFileObservation.Batch batch)
     {
         token.ThrowIfCancellationRequested();
         if (profile.Protocol != "SFTP" || profile.ReadOnly || profile.Id == Guid.Empty ||
@@ -16,7 +17,7 @@ internal static class ExplorerSave
         string path = Path.Combine(state, "stage", name);
         string root = plan.WriteRoot(profile);
         RecoveryItem.CheckWorkPath(plan.Root, path);
-        var staged = PendingCache.Inspect(root, token)
+        var staged = PendingCache.InspectForTransfer(root, name, name, token)
             .Where(x => x.Name.Equals(name, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
         if (staged.Length != 1 || staged[0].PathOnDisk != path) return false;
 
@@ -31,6 +32,7 @@ internal static class ExplorerSave
         if (edit is not { Complete: true, Receipt: { } receipt, InspectedHash: { } hash,
             PreviousEdit: false, Variant: null } || !hash.SequenceEqual(digest)) return false;
 
+        if (receipt.Baseline != null) batch.Reset();
         Guid completed = Guid.Empty;
         if (receipt.Baseline == Convert.ToHexString(hash))
         {
@@ -39,7 +41,7 @@ internal static class ExplorerSave
                 SftpEditBase.TryCapture(plan, profile, secret, pin, name, receipt.Baseline, token) != receipt.EditBase)
                 return false;
         }
-        else if (!SftpSend.SendClosed(plan, profile, secret, edit, pin, token, id => completed = id)) return false;
+        else if (!SftpSend.SendClosed(plan, profile, secret, edit, pin, token, id => completed = id, batch)) return false;
 
         // Preserve a closed copy outside the pending tree. Do not retire a later
         // save that appeared at the same path while verification was in flight.

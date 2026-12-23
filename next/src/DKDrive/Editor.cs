@@ -200,10 +200,16 @@ sealed class Editor : Window
         summary.ForeColor = Gray(210);
         Line("추천 설정", (usage, 163), (summary, 0));
         var auto = Check("프로그램 시작 시 자동 연결", p.Auto);
-        string[] accessModes = ["읽기 전용", "PC 편집", "수동 서버 쓰기 허용", "탐색기 서버 반영"];
-        int initialAccess = existing == null || invalidPort || p.LocalReadOnly ? 0 :
-            p.ReadOnly ? 1 : p.WritesOnConnect ? 3 : 2;
-        var access = Choices(accessModes[initialAccess], accessModes);
+        const int readOnlyAccess = 0, writeAccess = 1;
+        var access = Choices("읽기·쓰기", "읽기 전용", "읽기·쓰기");
+        // An older PC-only or manual profile has no equivalent in the two choices.
+        // Keep its stored flags until the user explicitly selects a replacement.
+        bool legacy = existing != null && !invalidPort && !p.LocalReadOnly && !p.WritesOnConnect;
+        if (existing != null)
+            access.SelectedIndex = legacy ? -1 : !invalidPort && p.WritesOnConnect ? writeAccess : readOnlyAccess;
+        bool KeepLegacy() => legacy && access.SelectedIndex < 0 && Sftp();
+        bool Writes() => Sftp() && access.SelectedIndex == writeAccess;
+        string legacyLabel = p.ReadOnly ? "기존 PC 편집 유지" : "기존 수동 전송 유지";
         access.AccessibleName = "SFTP 파일 작업";
         const string sendHint = "연결 해제 후 복구 확인에서 파일 전송 또는 조건부 교체를 선택합니다. 설정 버튼 우클릭 또는 Shift+F10으로 폴더 생성과 파일 이동·삭제·복원 메뉴를 엽니다.";
         var read = Caption("");
@@ -215,14 +221,13 @@ sealed class Editor : Window
                 bool checkKey = waiting && Key() && password.TextLength == 0;
                 string details = access.SelectedIndex switch
                 {
-                    1 => "편집본은 PC에만 남습니다. 연결을 끊은 뒤 복구 확인에서 별도 저장하세요.",
-                    2 => sendHint,
-                    3 => "직접 쓰기 연결을 선택하면 파일을 닫은 뒤 서버에 반영합니다. 자동 연결과 복구 재개 시에는 자동 전송하지 않습니다.",
+                    -1 when KeepLegacy() => p.ReadOnly ? "편집본은 PC에만 남습니다. 연결을 끊은 뒤 복구 확인에서 별도 저장하세요." : sendHint,
+                    writeAccess => "직접 쓰기 연결을 선택하면 파일을 닫은 뒤 서버에 반영합니다. 자동 연결과 복구 재개 시에는 자동 전송하지 않습니다.",
                     _ => "파일을 열고 복사할 수 있습니다. 드라이브에서 직접 수정할 수 없습니다."
                 };
                 read.Text = checkKey ? "키 암호 필요 시 대기" :
-                    waiting ? "시작 시 인증 대기" : access.SelectedIndex == 3 ? "자동 연결은 PC 편집만" : accessModes[access.SelectedIndex];
-                read.ForeColor = access.SelectedIndex == 0 && !waiting ? Gray(211) : Color.SandyBrown;
+                    waiting ? "시작 시 인증 대기" : Writes() ? "자동 연결은 PC 편집만" : KeepLegacy() ? legacyLabel : "읽기 전용";
+                read.ForeColor = access.SelectedIndex == readOnlyAccess && !waiting ? Gray(211) : Color.SandyBrown;
                 access.AccessibleDescription = details;
                 Tips.SetToolTip(access, details);
                 Tips.SetToolTip(read, (checkKey ? "암호 없는 개인키는 자동 연결합니다.\n" : "") +
@@ -276,8 +281,6 @@ sealed class Editor : Window
         var hint = Caption("");
         hint.ForeColor = Gray(178);
         var hintRow = Line("파일 작업", (access, 192), (hint, 0));
-        foreach (var field in new Control[] { host, user, port, key, folder })
-            field.TextChanged += (_, _) => { if (access.SelectedIndex >= 2) access.SelectedIndex = 0; };
         var expand = Btn("▸ 고급 옵션", null, true);
         expand.Height = 34;
         expand.TextAlign = ContentAlignment.MiddleLeft;
@@ -288,7 +291,9 @@ sealed class Editor : Window
         int basic = body.Controls.Count;
         var mode = Choices(p.Network ? "네트워크" : "로컬", "네트워크", "로컬");
         string basis = p.Usage is "개발 작업" or "외부망" ? p.Usage : "일반 NAS";
-        var original = Performance.From(p);
+        var original = Performance.From(Performance.UpgradeOverlayPreset(p));
+        Performance Recommended(string usageName) =>
+            Performance.Recommended(protocol.Text, usageName, Writes() || KeepLegacy());
         var options = original.Repair(Performance.For(p.Protocol, basis));
         bool repairOptions = options != original;
         var cache = Choices(Performance.CacheName(options.Cache), "전체 캐시", "쓰기 캐시");
@@ -307,6 +312,8 @@ sealed class Editor : Window
         var age = Number(options.Hours, 1);
         var wait = Number(options.WriteBack);
         var dir = Number(options.DirTime);
+        bool customDir = existing != null && options.DirTime != Recommended(basis).DirTime;
+        bool customRequests = existing != null && options.SftpRequests != Recommended(basis).SftpRequests;
         var buffer = Number(options.BufferMB);
         var transfers = Number(options.Transfers);
         var limit = Number(options.Bandwidth);
@@ -375,7 +382,7 @@ sealed class Editor : Window
                 applying = false;
                 return;
             }
-            bool pc = Sftp() && access.SelectedIndex > 0;
+            bool pc = Writes() || KeepLegacy();
             const string readOnly = "읽기 전용 연결에만 적용됩니다.";
             string mark = pc ? "※ " : "";
             modeRow.Controls[0].Text = mark + "드라이브 형식";
@@ -386,13 +393,13 @@ sealed class Editor : Window
             sizeRow.SetColumnSpan(sizeRow.Controls[2], pc ? 2 : 1);
             modeRow.Controls[2].Text = pc ? "복구 시 서버에서 다시 읽기" : "캐시 모드";
             sizeRow.Controls[2].Text = pc ? "미전송 파일은 PC에 보존" : "보존 시간 (시간)";
-            scope.Text = !pc ? "서버 전송 안 함" : access.SelectedIndex == 3 ? "쓰기 연결에서 자동 전송" : "기본 연결은 자동 전송 안 함";
+            scope.Text = !pc ? "서버 전송 안 함" : Writes() ? "쓰기 연결에서 자동 전송" : "기본 연결은 자동 전송 안 함";
             mode.AccessibleDescription = pc ? readOnly : null;
             Tips.SetToolTip(mode, mode.AccessibleDescription);
             cache.AccessibleDescription =
                 "전체 캐시는 서버 변경 시 이전 내용과 새 내용이 섞일 수 있습니다.\n쓰기 캐시는 서버 파일 변경 시 새로 고침 후 다시 여세요.\n두 모드 모두 읽기 전용입니다.";
             Tips.SetToolTip(cache, cache.AccessibleDescription);
-            var recommended = Performance.For(protocol.Text, basis);
+            var recommended = Recommended(basis);
             var defaults = recommended.Display();
             for (int i = 0; i < values.Length; i++)
             {
@@ -411,7 +418,7 @@ sealed class Editor : Window
             usage.SelectedItem = manual ? "사용자 지정" : basis;
             bool full = cache.SelectedIndex == 0;
             bool stale = full || dir.Value > 0;
-            stale &= !pc;
+            stale &= !pc && (manual || !Sftp() || basis != "일반 NAS");
             summary.ForeColor = stale ? Color.SandyBrown : Gray(210);
             summary.Text = full ? "변경 전후 내용이 섞일 수 있습니다."
                 : stale ? "변경 시 새로 고침 후 다시 여세요."
@@ -447,7 +454,7 @@ sealed class Editor : Window
         }
         bool Apply(string selected, bool ask)
         {
-            var target = Performance.For(protocol.Text, selected);
+            var target = Recommended(selected);
             var changes = Current().Changes(target);
             if (wait.Value != target.WriteBack)
                 changes += "\n\n서버 반영 대기 시간은 저장만 하며 현재 사용하지 않습니다.";
@@ -456,6 +463,7 @@ sealed class Editor : Window
                 return false;
             applying = true;
             basis = selected;
+            customDir = customRequests = false;
             mode.SelectedIndex = 0;
             cache.SelectedItem = Performance.CacheName(target.Cache);
             int[] numbers = [target.SizeGB,target.Hours,target.WriteBack,target.DirTime,target.BufferMB,
@@ -476,7 +484,13 @@ sealed class Editor : Window
         foreach (var n in values)
         {
             n.Enter += (_, _) => n.Select(0, n.Text.Length);
-            n.ValueChanged += (_, _) => { if (!applying) Describe(); };
+            n.ValueChanged += (_, _) =>
+            {
+                if (applying) return;
+                if (n == dir) customDir = true;
+                if (n == requests) customRequests = true;
+                Describe();
+            };
         }
         OnChoice(mode, () => { if (!applying) Describe(); });
         OnChoice(cache, () => { if (!applying) Describe(); });
@@ -491,7 +505,7 @@ sealed class Editor : Window
                 size.Focus();
                 return;
             }
-            if (!Apply(usage.Text, Current() != Performance.For(protocol.Text, basis))) Describe();
+            if (!Apply(usage.Text, Current() != Recommended(basis))) Describe();
         });
         restore.Click += (_, _) => Apply(basis, true);
         bool Sftp() => protocol.Text == "SFTP";
@@ -502,7 +516,7 @@ sealed class Editor : Window
             ShowStartupState();
             modeRow.ColumnStyles[0].Width = Math.Max(Px(114),
                 TextRenderer.MeasureText(modeRow.Controls[0].Text, modeRow.Font).Width + Px(2));
-            timing.Text = expanded && s && access.SelectedIndex > 0
+            timing.Text = expanded && (Writes() || KeepLegacy())
                 ? existing == null ? "※ 읽기 전용 연결에만 적용" : "※ 읽기 전용 한정 · 다음 연결부터 적용"
                 : existing == null ? "" : "변경 사항은 다음 연결부터 적용됩니다.";
             requestRow.Controls[0].Visible = requests.Visible = s;
@@ -522,7 +536,9 @@ sealed class Editor : Window
             hintRow.ColumnStyles[1].Width = s ? Px(192) : 0;
             hintRow.Visible = s || insecure;
             hint.ForeColor = insecure ? Color.SandyBrown : Gray(180);
-            hint.Text = insecure ? "HTTP는 계정과 비밀번호를 평문으로 전송합니다." : "처음 연결할 때 서버 지문을 확인합니다.";
+            hint.Text = insecure ? "HTTP는 계정과 비밀번호를 평문으로 전송합니다." :
+                KeepLegacy() ? legacyLabel + " · 선택 시 변경" :
+                Writes() ? "쓰기 연결 시 서버에 반영합니다." : "처음 연결할 때 서버 지문을 확인합니다.";
             expand.AccessibleName = expanded ? "고급 옵션 접기" : "고급 옵션 펼치기";
             expand.Text = expanded ? "▾ 고급 옵션" : "▸ 고급 옵션";
 
@@ -571,6 +587,9 @@ sealed class Editor : Window
         }
         host.Leave += (_, _) => SplitAddress();
         port.TextChanged += (_, _) => { if (port.Modified) custom = port.TextLength > 0; };
+        if (existing != null)
+            foreach (var field in new Control[] { host, user, port, key, folder })
+                field.TextChanged += (_, _) => access.SelectedIndex = readOnlyAccess;
         OnChoice(protocol, () =>
         {
             if (applying) return;
@@ -582,7 +601,7 @@ sealed class Editor : Window
                 summary.ForeColor = Gray(210);
                 Describe();
             }
-            else if (!Apply(basis, Current() != Performance.For(previousProtocol, basis)))
+            else if (!Apply(basis, Current() != Performance.Recommended(previousProtocol, basis, access.SelectedIndex == writeAccess || legacy && access.SelectedIndex < 0)))
             {
                 applying = true;
                 protocol.SelectedItem = previousProtocol;
@@ -590,18 +609,31 @@ sealed class Editor : Window
                 Describe();
                 return;
             }
-            access.SelectedIndex = 0;
+            if (existing != null) access.SelectedIndex = readOnlyAccess;
             previousProtocol = protocol.Text;
             password.Clear();
             LayoutFields();
         });
         OnChoice(method, () =>
         {
-            access.SelectedIndex = 0;
+            if (existing != null) access.SelectedIndex = readOnlyAccess;
             password.Clear();
             LayoutFields();
         });
-        OnChoice(access, () => { Describe(); LayoutFields(); });
+        OnChoice(access, () =>
+        {
+            bool overlay = Writes() || KeepLegacy();
+            if (!applying && Sftp())
+            {
+                var target = Performance.Recommended("SFTP", basis, overlay);
+                applying = true;
+                if (!customDir) dir.Value = target.DirTime;
+                if (!customRequests) requests.Value = target.SftpRequests;
+                applying = false;
+            }
+            Describe();
+            LayoutFields();
+        });
         OnChoice(scheme, () => { password.Clear(); LayoutFields(); });
         expand.Click += (_, _) => { expanded = !expanded; LayoutFields(); };
         Load += (_, _) => LayoutFields();
@@ -734,13 +766,13 @@ sealed class Editor : Window
                 User = user.Text.Trim(),
                 Key = Key() ? key.Text : "",
                 Https = scheme.Text == "HTTPS",
-                ReadOnly = !Sftp() || access.SelectedIndex < 2,
-                PcEditing = Sftp() && access.SelectedIndex > 0,
-                ExplorerWrites = Sftp() && access.SelectedIndex == 3,
+                ReadOnly = KeepLegacy() ? p.ReadOnly : !Writes(),
+                PcEditing = KeepLegacy() ? p.PcEditing : Writes(),
+                ExplorerWrites = KeepLegacy() ? p.ExplorerWrites : Writes(),
                 VerifiedGB = Sftp() ? (int)verifiedSize.Value : p.VerifiedGB,
                 VerifiedDays = Sftp() ? (int)verifiedDays.Value : p.VerifiedDays,
                 Usage = basis,
-                PresetVersion = 1,
+                PresetVersion = 2,
                 Auto = auto.Checked,
                 Network = mode.SelectedIndex == 0,
                 Cache = Current().Cache,
@@ -760,13 +792,12 @@ sealed class Editor : Window
                 MessageBox.Show(this, "이미 사용 중인 드라이브 문자입니다.", Text);
                 return;
             }
-            if (Result.WritesOnConnect && (initialAccess != 3 || !p.SameLogin(Result) || p.Folder != Result.Folder || p.Drive != Result.Drive))
+            if (Result.WritesOnConnect && (existing == null || !p.WritesOnConnect || !p.SameLogin(Result) || p.Folder != Result.Folder || p.Drive != Result.Drive))
             {
                 string warning = $"{Result.Drive}  {Result.Host}  {Result.Folder}\n\n" +
                     "앞으로 ‘쓰기 연결’ 또는 ‘저장 후 연결’을 누르면 이 드라이브를 사용하는 모든 프로그램의 저장·이름 변경·이동을 서버에 반영합니다. 삭제한 파일은 서버에 다른 이름으로 보관합니다.\n\n" +
                     "동시에 여러 사람이 수정하는 폴더에서는 사용하지 마세요. 자동 연결과 복구 재개 시에는 자동 전송하지 않습니다.\n\n이 설정을 저장할까요?";
-                if (MessageBox.Show(this, warning, "탐색기 서버 반영", MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                if (!ConfirmPreset("SFTP 읽기·쓰기 확인", warning)) return;
             }
             if (!await ConfirmChange(Result)) return;
             Connect = connect;

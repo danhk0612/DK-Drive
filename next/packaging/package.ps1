@@ -4,7 +4,7 @@ param([string]$OutputDirectory = (Join-Path $PSScriptRoot '..\obj\release-packag
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Use PowerShell 7 x64 on Windows.' }
-$version = '1.0.0'
+$version = '1.1.0'
 $base = "DK-Drive-v$version-win-x64"
 $next = (Resolve-Path "$PSScriptRoot\..").Path
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
@@ -35,10 +35,24 @@ try {
 $exe = Get-Item "$payload\DK-Drive.exe"
 $pe = [Reflection.PortableExecutable.PEReader]::new([IO.File]::OpenRead($exe.FullName))
 try {
-    if ($pe.PEHeaders.CoffHeader.Machine -ne 'Amd64' -or $exe.VersionInfo.ProductVersion.Split('+')[0] -ne $version) {
+    if ($pe.PEHeaders.CoffHeader.Machine -ne 'Amd64' -or $exe.VersionInfo.ProductVersion.Split('+')[0] -ne $version -or
+        $exe.VersionInfo.FileVersion -ne "$version.0") {
         throw 'Unexpected PE architecture or product version.'
     }
 } finally { $pe.Dispose() }
+# Verify each image in the product icon is present in the published apphost
+# before using its PE resources for both the shortcut and Installed Apps.
+$icon = [IO.File]::ReadAllBytes("$next\src\DKDrive\DK-Drive.ico")
+$images = [BitConverter]::ToUInt16($icon, 4)
+if (!$images -or [BitConverter]::ToUInt32($icon, 0) -ne 65536) { throw 'Invalid product icon.' }
+$appHex = [Convert]::ToHexString([IO.File]::ReadAllBytes($exe.FullName))
+for ($i = 0; $i -lt $images; $i++) {
+    $length = [BitConverter]::ToInt32($icon, 14 + 16 * $i)
+    $offset = [BitConverter]::ToInt32($icon, 18 + 16 * $i)
+    if ($length -le 0 -or !$appHex.Contains([Convert]::ToHexString($icon, $offset, $length))) {
+        throw "Missing product icon image $i in apphost."
+    }
+}
 $config = Get-Content "$payload\DK-Drive.runtimeconfig.json" -Raw | ConvertFrom-Json
 if (!($config.runtimeOptions.frameworks | Where-Object { $_.name -eq 'Microsoft.WindowsDesktop.App' -and $_.version -like '10.*' })) {
     throw 'Expected framework-dependent .NET 10 Desktop application.'
@@ -86,7 +100,7 @@ foreach ($file in Get-ChildItem -LiteralPath $payload -File) {
     if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne
         (Get-FileHash -LiteralPath "$work\zip-check\$($file.Name)").Hash) { throw "ZIP mismatch: $($file.Name)" }
 }
-& "$PSScriptRoot\installer.ps1" -Payload $payload -Work $work -Destination $msi
+& "$PSScriptRoot\installer.ps1" -Payload $payload -Work $work -Destination $msi -Version $version
 $hashes = foreach ($path in @($zip,$msi)) {
     (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($path)
 }

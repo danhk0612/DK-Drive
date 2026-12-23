@@ -123,6 +123,26 @@ internal sealed class SftpActionJournal(MountPlan plan, Profile profile)
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return false; }
     }
 
+    // Caller holds Lease. A folder rename must not let an old restore
+    // ticket claim a different file at its former destination.
+    internal bool BlocksFolderChange(string from, string? to, CancellationToken token)
+    {
+        var history = History();
+        if (Incomplete) return true;
+        var newer = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in history)
+        {
+            token.ThrowIfCancellationRequested();
+            bool Below(string folder) => item.Destination.Equals(folder, StringComparison.OrdinalIgnoreCase) ||
+                item.Destination.StartsWith(folder + "\\", StringComparison.OrdinalIgnoreCase);
+            if ((Below(from) || to != null && Below(to)) &&
+                !newer.Contains(item.Destination) && !Spent(item.Id)) return true;
+            newer.Add(item.Source);
+            newer.Add(item.Destination);
+        }
+        return false;
+    }
+
     internal void ReserveRestore(Guid id)
     {
         using var marker = new FileStream(Checked(Key(id) + ".restore"), FileMode.CreateNew,

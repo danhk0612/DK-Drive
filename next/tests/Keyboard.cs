@@ -50,6 +50,64 @@ public class Keyboard
         }
     }
 
+    static void CheckFileAccess(Form owner)
+    {
+        static IEnumerable<Control> Fields(Control root) =>
+            root.Controls.Cast<Control>().SelectMany(c => Fields(c).Prepend(c));
+        static ComboBox Access(Editor e) => Fields(e).OfType<ComboBox>().Single(c => c.AccessibleName == "SFTP 파일 작업");
+        var prompts = new List<string>();
+        bool allow = false;
+        using var add = new Editor(null, [])
+        {
+            ConfirmPreset = (title, _) => { prompts.Add(title); return allow; }
+        };
+        add.Show(owner);
+        foreach (var field in new[] { "이름", "주소", "계정", "원격 경로" })
+            Fields(add).OfType<TextBox>().Single(c => c.AccessibleName == field).Text = field == "주소" ? "localhost" : "test";
+        Assert.Equal("읽기·쓰기", Access(add).Text);
+        NumericUpDown Number(string name) => Fields(add).OfType<NumericUpDown>().Single(c => c.AccessibleName == name);
+        var timeout = Number("연결 제한 (초)");
+        var originalTimeout = timeout.Value;
+        timeout.Value = 44;
+        Access(add).SelectedItem = "읽기 전용";
+        Assert.Equal(5, Number("폴더 정보 유지 (초)").Value);
+        Assert.Equal(1, Number("파일당 요청 (개)").Value);
+        Assert.Equal(44, timeout.Value);
+        Access(add).SelectedItem = "읽기·쓰기";
+        Assert.Equal(5, Number("폴더 정보 유지 (초)").Value);
+        Assert.Equal(4, Number("파일당 요청 (개)").Value);
+        timeout.Value = originalTimeout;
+        ((Button)add.AcceptButton!).PerformClick();
+        Assert.Equal("SFTP 읽기·쓰기 확인", Assert.Single(prompts));
+        Assert.Equal(DialogResult.None, add.DialogResult);
+        Assert.False(add.Connect);
+        allow = true;
+        ((Button)add.AcceptButton!).PerformClick();
+        Assert.True(add.Connect && add.Result.WritesOnConnect);
+        Assert.Equal(Performance.Recommended("SFTP", add.Result.Usage, true), Performance.From(add.Result));
+        Assert.Equal(2, prompts.Count);
+        add.Hide();
+        foreach (var profile in new[]
+        {
+            add.Result,
+            add.Result with { ReadOnly = true, PcEditing = false, ExplorerWrites = false },
+            add.Result with { ReadOnly = true, ExplorerWrites = false },
+            add.Result with { ExplorerWrites = false },
+            add.Result with { PcEditing = false, ExplorerWrites = false }
+        })
+        {
+            using var edit = new Editor(profile, [profile]) { ConfirmPreset = (_, _) => false };
+            edit.Show(owner);
+            Assert.Equal(2, Access(edit).Items.Count);
+            ((Button)edit.AcceptButton!).PerformClick();
+            Assert.Equal(DialogResult.OK, edit.DialogResult);
+            Assert.Equal(profile.Id, edit.Result.Id);
+            Assert.Equal(profile.ReadOnly, edit.Result.ReadOnly);
+            Assert.Equal(profile.PcEditing, edit.Result.PcEditing);
+            Assert.Equal(profile.ExplorerWrites, edit.Result.ExplorerWrites);
+        }
+    }
+
     [Theory]
     [InlineData(516)]
     [InlineData(580)]
@@ -132,6 +190,9 @@ public class Keyboard
                 Tabs(editor, "드라이브", "이름", "추천 설정", "프로그램 시작 시 자동 연결", "주소", "포트",
                     "원격 경로", "계정", "개인키 파일", "찾아보기", "키 암호", "키 암호 저장", "SFTP 파일 작업");
                 var access = (ComboBox)Current(editor);
+                Assert.Equal(2, access.Items.Count);
+                Assert.Equal("읽기·쓰기", access.Text);
+                access.SelectedItem = "읽기 전용";
                 Assert.Equal("읽기 전용", access.Text);
                 Tabs(editor, "고급 옵션 펼치기");
                 Press(editor, Keys.Enter);
@@ -173,6 +234,8 @@ public class Keyboard
                 Assert.False(editor.Connect);
                 Assert.Equal("/한글 폴더", editor.Result.Folder);
                 Assert.Equal(5006, editor.Result.Port);
+                Assert.True(editor.Result.LocalReadOnly);
+                Assert.False(editor.Result.WritesOnConnect);
                 editor.Hide();
                 using var edit = new Editor(editor.Result, [editor.Result], new Size(800, height));
                 edit.Show(main);
@@ -182,6 +245,7 @@ public class Keyboard
                 Assert.Equal(DialogResult.Cancel, edit.DialogResult);
                 edit.Hide();
 
+                if (height == 688) CheckFileAccess(main);
                 var profile = new Profile();
                 var staged = Path.Combine(MountPlan.Default.CachePath(profile), "stage", "edit.txt");
                 using var recovery = new RecoveryDialog(profile, Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString()),

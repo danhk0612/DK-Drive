@@ -199,6 +199,9 @@ sealed partial class MainWindow : Window
 
     sealed record RowState(Profile Profile, bool Online, bool Busy, string Label, string? Notice, int Dpi);
 
+    internal static bool BlockAction(bool busy, bool online, bool reading, bool disconnectQueued) =>
+        disconnectQueued || (busy && !(online && reading));
+
     void Render()
     {
         if (header.Controls.Count == 0)
@@ -236,7 +239,10 @@ sealed partial class MainWindow : Window
             var label = on || unconfirmed ? "연결 끊기" : ActionText(p);
             bool writeConnection = p.WritesOnConnect && label is "연결" or "다시 연결";
             if (writeConnection) label = "쓰기 연결";
-            var display = new RowState(p, on, busy.Contains(p.Id), label, notices.GetValueOrDefault(p.Id), DeviceDpi);
+            bool queued = disconnectAfterRead.Contains(p.Id);
+            bool blocked = BlockAction(busy.Contains(p.Id), on,
+                mounts.TryGetValue(p.Id, out var active) && !active.Polling.IsCompleted, queued);
+            var display = new RowState(p, on, blocked, label, queued ? "해제 중" : notices.GetValueOrDefault(p.Id), DeviceDpi);
             if (previous.Remove(p.Id, out var old))
             {
                 if (display.Equals(old.Tag))
@@ -373,8 +379,9 @@ sealed partial class MainWindow : Window
 
     void StopExplorerWrites(Profile p, Mount session)
     {
-        bool Current() => !quitting && !busy.Contains(p.Id) && mounts.GetValueOrDefault(p.Id) == session &&
-            session.CanCancelWrites;
+        bool Current() => !quitting && mounts.GetValueOrDefault(p.Id) == session &&
+            !BlockAction(busy.Contains(p.Id), online.Contains(p.Id), !session.Polling.IsCompleted,
+                disconnectAfterRead.Contains(p.Id)) && session.CanCancelWrites;
         if (!Current()) return;
         string message = $"{p.Drive}  이번 연결에서 자동 전송을 중지할까요?\n\n" +
             "대기 중인 서버 작업을 취소하고 이후 편집은 PC에만 저장합니다. " +

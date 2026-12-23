@@ -659,6 +659,10 @@ sealed record MountPlan(string Exe, string Root, string KnownHosts)
     public ProcessStartInfo Build(Profile p, string obscured, bool readTrial = true, string? algorithms = null)
     {
         ValidateEndpoint(p);
+        // Keep the five-second listing cache in WinFsp only. Direct fallback
+        // (including folders with brackets) also needs fresh rclone lengths.
+        if (p.LocalReadOnly && p.Protocol == "SFTP" && p.Usage == "일반 NAS" &&
+            p.Cache == "writes" && p.DirTime == 5) p = p with { DirTime = 0 };
         string path = RemotePath(p);
         bool sftp = p.Protocol == "SFTP";
         var cmd = Command("mount", path, p.Drive, "--cache-dir", readTrial || p.ReadOnly ? Path.Combine(Root, "read-cache", p.Id.ToString("N"), Path.GetFileName(CachePath(p))) : CachePath(p),
@@ -733,6 +737,16 @@ sealed record MountPlan(string Exe, string Root, string KnownHosts)
             if (p.Https && WebDavCaCertificate != null) cmd.Environment["RCLONE_CA_CERT"] = WebDavCaCertificate;
         }
         if (obscured != "") Field(sftp && p.Key != "" ? "KEY_FILE_PASS" : "PASS", obscured);
+    }
+
+    // Keep the transport warm without extending the lifetime of directory entries.
+    internal static void KeepReadSession(ProcessStartInfo cmd, Profile p, bool recoveryHold)
+    {
+        if (recoveryHold || !p.LocalReadOnly || p.Protocol != "SFTP" || string.IsNullOrEmpty(p.Name) ||
+            p.Usage is not ("개발 작업" or "외부망") || Performance.From(p) != Performance.For(p.Protocol, p.Usage))
+            return;
+        cmd.ArgumentList.Add("--sftp-idle-timeout");
+        cmd.ArgumentList.Add("120s");
     }
 
     static void AddTransferOptions(ProcessStartInfo cmd, Profile p)

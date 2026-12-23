@@ -624,6 +624,31 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
         return digest == null ? null : node.Name;
     }
 
+    protected virtual bool FolderOpen(object node) => false;
+    protected static ulong FolderStamp(object handle) => ((Node)handle).LastWrite;
+    protected static bool IsFolder(object handle) => handle is Node { Directory: true };
+    protected string FolderSource(object handle, string raw) =>
+        handle is Node { Directory: true, Linked: true } node && node.Name.Length != 0 &&
+        StringComparer.OrdinalIgnoreCase.Equals(raw, @"\" + node.Name) &&
+        remote.Contains(node.Name) && nodes.GetValueOrDefault(node.Name) == node ? node.Name : null;
+
+    protected string FolderDestination(string raw) => Resolve(raw);
+    protected bool FolderEmpty(string name) => LoadDirectory(name) && !Offline &&
+        (!childrenByFolder.TryGetValue(name, out var children) || children.Count == 0);
+
+    protected bool PendingBelow(string name) => local.Any(path =>
+        path.Equals(name, StringComparison.OrdinalIgnoreCase) ||
+        path.StartsWith(name + "\\", StringComparison.OrdinalIgnoreCase));
+
+    protected void ForgetFolder(string name)
+    {
+        CheckOrigins(name, []);
+        ForgetDescendants(name);
+        remote.Remove(name);
+        RemovedDescendant(name);
+        Published(name);
+    }
+
     protected bool Occupied(string name) => entries.ContainsKey(name) || local.Contains(name);
 
     protected void Published(string name)
@@ -922,6 +947,10 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
                 // descendants would otherwise be unreachable after reconnection.
                 // Case-only replacement can point at a different SFTP subtree.
                 if (!folders.Contains(old) || batch[old].Name != old) ForgetDescendants(old);
+                // A zero-duration listing may refresh between Open and Rename or
+                // CanDelete. Keep only handles to an unchanged directory entry.
+                else if (nodes.TryGetValue(old, out var held) && held.Directory &&
+                    entries[old] == batch[old] && FolderOpen(held)) continue;
                 ForgetEntry(old);
             }
         }
@@ -1024,20 +1053,43 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
         ulong length = directory ? 0 : checked((ulong)size);
         return new Info { FileAttributes = directory ? 16u : 32u, FileSize = length, AllocationSize = (length + 4095) & ~4095UL };
     }
+    bool LoadDirectory(string dir)
+    {
+        CheckRefresh();
+        if (dir.Length != 0 && (Resolve(@"\" + dir) != dir ||
+            !entries.TryGetValue(dir, out var entry) || !entry.Directory)) return false;
+        Load(dir);
+        return true;
+    }
+
+    // WinFsp can answer an exact-name query without constructing a sorted
+    // enumeration or walking every sibling for a missing shell metadata file.
+    public override int GetDirInfoByName(object n, object d, string name, out string normalized, out Info info)
+    {
+        normalized = null;
+        info = default;
+        string dir = ((Node)n).Name;
+        if (string.IsNullOrEmpty(name) || MountPlan.AmbiguousWindowsName(name))
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        if (!LoadDirectory(dir) || !entries.TryGetValue(Path.Combine(dir, name), out var entry))
+            return Offline ? STATUS_DEVICE_NOT_READY : STATUS_OBJECT_NAME_NOT_FOUND;
+        normalized = Path.GetFileName(entry.Name);
+        info = Describe(entry.Directory, entry.Size);
+        info.LastWriteTime = entry.LastWrite;
+        return 0;
+    }
+
     public override bool ReadDirectoryEntry(object n, object d, string pattern, string marker, ref object context, out string leaf, out Info info)
     {
         string dir = ((Node)n).Name;
         if (context == null)
         {
-            CheckRefresh();
-            if (dir.Length != 0 && (Resolve(@"\" + dir) != dir ||
-                !entries.TryGetValue(dir, out var entry) || !entry.Directory))
+            if (!LoadDirectory(dir))
             {
                 leaf = null;
                 info = default;
                 return false;
             }
-            Load(dir);
             // Windows may resume the same directory many times with a marker.
             // Keep each cursor on its immutable snapshot until the batch ends.
             if (!listings.TryGetValue(dir, out var children))
@@ -1087,6 +1139,14 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
     public override int GetSecurity(object n, object d, ref byte[] data) { data = sd; return 0; }
     public override int Open(string raw, uint options, uint access, out object n, out object d, out Info info, out string normalized)
     {
+        const FileSystemRights mutation = FileSystemRights.Write | FileSystemRights.Delete |
+            FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+        if (readOnly && (access & (uint)mutation) != 0)
+        {
+            n = d = normalized = null;
+            info = default;
+            return STATUS_ACCESS_DENIED;
+        }
         int status = OpenFile(raw, access, out n, out d, out info, true);
         // Use the spelling from the listing for change notifications too.
         // Otherwise WinFsp may report an upper-case alias to folder indexers.
@@ -1102,6 +1162,7 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
     }
 
     protected virtual void Observed(Entry entry, string hash) { }
+    internal bool VerifyOnEdit { get; init; }
     protected virtual SftpEditBase CaptureOriginal(string name, string digest) => null;
 
     void RememberOrigin(string name, string hash)
@@ -1132,6 +1193,8 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
         };
     }
 
+    protected virtual Reader.RemoteRead OpenStream(string name) => null;
+
     int OpenFile(string raw, uint access, out object n, out object d, out Info info, bool retryLength)
     {
         n = d = null;
@@ -1156,6 +1219,30 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
             }
             bool write = (access & 6) != 0;
             if (readOnly && write) return STATUS_ACCESS_DENIED;
+            if (readOnly)
+            {
+                try
+                {
+                    long openedAt = generationId;
+                    if (OpenStream(name) is { } stream)
+                    {
+                        if (!node.Linked || node.Name != name || !ReadCurrent(openedAt) || Offline)
+                        {
+                            stream.Dispose();
+                            return retryLength ? OpenFile(raw, access, out n, out d, out info, false) : STATUS_IO_DEVICE_ERROR;
+                        }
+                        if (stream.Length != entries[name].Size || stream.LastWrite != 0 &&
+                            stream.LastWrite != entries[name].LastWrite) RequestRefresh();
+                        d = stream;
+                        return GetFileInfo(n, d, out info);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or OperationCanceledException or HttpRequestException)
+                {
+                    RequestRefresh();
+                    return STATUS_IO_DEVICE_ERROR;
+                }
+            }
             if (!write && !Offline && !local.Contains(name) && small.TryGetValue(name, out var hit))
             {
                 MemoryHits++;
@@ -1293,12 +1380,24 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
                         long generation = generationId;
                         string digest = OriginParent(name)?.Files.GetValueOrDefault(name);
                         small.TryGetValue(name, out var verified);
-                        var evidence = digest == null ? null : CaptureOriginal(name, digest);
+                        // Verify the bytes used for this preview, even when origin history
+                        // cannot authorize replacement. Never promote an ambiguous name.
+                        string seed = VerifyOnEdit
+                            ? (verified == null ? cache?.Hash : Convert.ToHexString(SHA256.HashData(verified)))
+                            : digest;
+                        var evidence = seed == null ? null : CaptureOriginal(name, seed);
                         if (!node.Linked || node.Name != name || !ReadCurrent(generation) || Offline ||
                             local.Contains(name) || reads.GetValueOrDefault(name) != cache ||
-                            small.GetValueOrDefault(name) != verified)
-                            return retryLength ? OpenFile(raw, access, out n, out d, out info, false) : STATUS_IO_DEVICE_ERROR;
-                        node.EditBase = evidence;
+                            small.GetValueOrDefault(name) != verified || node.Preview != null ||
+                            OriginParent(name)?.Files.GetValueOrDefault(name) != digest)
+                            return !VerifyOnEdit && retryLength ? OpenFile(raw, access, out n, out d, out info, false) : STATUS_IO_DEVICE_ERROR;
+                        if (VerifyOnEdit && (evidence == null || evidence.Digest != seed ||
+                            (digest != null && digest != seed)))
+                        {
+                            RequestRefresh();
+                            return STATUS_IO_DEVICE_ERROR;
+                        }
+                        node.EditBase = digest == null ? null : evidence;
                         long length = verified?.LongLength ?? entries[name].Size;
                         RequireSpace(length);
                         Directory.CreateDirectory(folder);
@@ -1321,7 +1420,7 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
                                 {
                                     // Never attach a private copy to a newer node or discard its cache.
                                     Retire(path);
-                                    return retryLength ? OpenFile(raw, access, out n, out d, out info, false) : STATUS_IO_DEVICE_ERROR;
+                                    return !VerifyOnEdit && retryLength ? OpenFile(raw, access, out n, out d, out info, false) : STATUS_IO_DEVICE_ERROR;
                                 }
                                 if (!valid)
                                 {
@@ -1507,6 +1606,11 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
         var node = (Node)n;
         info = Describe(node.Directory, d switch { AttributesOnly a => a.Size, byte[] data => data.Length, FileStream f => f.Length, _ => 0 });
         info.LastWriteTime = node.LastWrite;
+        if (d is Reader.RemoteRead stream)
+        {
+            info = Describe(false, stream.Length);
+            info.LastWriteTime = stream.LastWrite;
+        }
         if (node.Linked && node.Dirty) Staged();
         if (node.Linked && node.Dirty && d is FileStream { CanWrite: true } &&
             (entries[node.Name].Size != (long)info.FileSize || entries[node.Name].LastWrite != node.LastWrite))
@@ -1520,7 +1624,7 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
     // operation. A failed copy must prevent mutation of the staged file.
     // The trial has one synchronous writer. Count both legacy flat backups and
     // per-file history once, including unfinished copies. Never prune on failure.
-    long used = HistoryBytes(new DirectoryInfo(history));
+    long used = readOnly ? 0 : HistoryBytes(new DirectoryInfo(history));
     protected static long Charge(long size) => checked((Math.Max(1, size) + 4095) / 4096 * 4096);
     static long HistoryBytes(DirectoryInfo folder)
     {
@@ -1699,7 +1803,9 @@ class DriveVolume(string stage, string prefix, string history, Receipts receipts
         try
         {
             // The rented array may exceed the caller's native buffer.
-            int count = RandomAccess.Read(((FileStream)d).SafeFileHandle, buffer.AsSpan(0, length), checked((long)offset));
+            int count = d is Reader.RemoteRead stream
+                ? stream.Read(checked((long)offset), buffer, length)
+                : RandomAccess.Read(((FileStream)d).SafeFileHandle, buffer.AsSpan(0, length), checked((long)offset));
             bytes = (uint)count;
             Marshal.Copy(buffer, 0, buf, count);
             return count == 0 ? STATUS_END_OF_FILE : 0;

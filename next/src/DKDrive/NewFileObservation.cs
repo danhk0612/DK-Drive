@@ -7,12 +7,74 @@ namespace DKDrive;
 // Recovery opens a fresh pinned session. It never runs the trial's mutation probes.
 internal static class NewFileObservation
 {
+    // Scoped to a single serial queue drain. Never share a writer with either verifier.
+    internal sealed class Batch : IDisposable
+    {
+        internal readonly Session Writer = new(), Reader = new(), Verifier = new();
+        int used;
+        long deadline;
+
+        internal void BeginFile()
+        {
+            if (used >= 64 || Environment.TickCount64 >= deadline) Reset();
+            if (used++ == 0) deadline = Environment.TickCount64 + 15000;
+        }
+
+        internal void Reset()
+        {
+            // A failed transport shutdown must not strand the remaining queue.
+            static void Release(Session session)
+            {
+                try { session.Close(); }
+                catch (Exception) { /* Close detaches both resources before disposal. */ }
+            }
+            Release(Writer);
+            Release(Reader);
+            Release(Verifier);
+            used = 0;
+        }
+
+        public void Dispose() => Reset();
+    }
+
+    internal sealed class Session : IDisposable
+    {
+        internal PrivateKeyFile? Key;
+        internal SftpClient? Client;
+        internal Profile? Owner;
+        internal ServerIdentity? Pin;
+
+        internal void Close()
+        {
+            var client = Client;
+            var key = Key;
+            Client = null;
+            Key = null;
+            Owner = null;
+            Pin = null;
+            try { client?.Dispose(); }
+            finally { key?.Dispose(); }
+        }
+
+        public void Dispose() => Close();
+    }
+
     internal static T Connected<T>(Profile p, string secret, MountPlan plan, ServerIdentity pin,
-        Func<SftpClient, T> run, CancellationToken token = default)
+        Func<SftpClient, T> run, CancellationToken token = default, Session? session = null)
     {
         token.ThrowIfCancellationRequested();
-        using var key = SftpCreate.OpenKey(p.Key, secret);
-        using var connection = key == null
+        using var single = session == null ? new Session() : null;
+        session ??= single!;
+        if (session.Client != null)
+        {
+            if (!ReferenceEquals(p, session.Owner) || session.Pin != pin) throw new RecoveryChanged();
+            if (session.Client.IsConnected) return run(session.Client);
+            session.Close();
+        }
+        session.Owner = p;
+        session.Pin = pin;
+        var key = session.Key = SftpCreate.OpenKey(p.Key, secret);
+        var connection = session.Client = key == null
             ? new SftpClient(p.Host.Trim('[', ']'), p.Port, p.User, secret)
             : new SftpClient(p.Host.Trim('[', ']'), p.Port, p.User, key);
         MountPlan.ReadHostKeyFailure? trustFailure = null;
@@ -29,7 +91,8 @@ internal static class NewFileObservation
     }
 
     internal static SftpCreate.Confirmation Query(MountPlan plan, Profile p, string secret,
-        NewFileRequest.Entry entry, NewFileRequest.Permissions access, CancellationToken token, bool restore = false)
+        NewFileRequest.Entry entry, NewFileRequest.Permissions access, CancellationToken token, bool restore = false,
+        Session? session = null)
     {
         token.ThrowIfCancellationRequested();
         _ = SftpCreate.RelativePath(p, entry.Name);
@@ -45,7 +108,7 @@ internal static class NewFileObservation
                 : Observe(reader, entry, access, token);
             token.ThrowIfCancellationRequested();
             return store.Pin() == pin ? status : SftpCreate.Confirmation.Unverified;
-        }, token);
+        }, token, session);
     }
 
     internal static NewFileRequest.Permissions? ReadAccess(SftpClient client, string path) =>
@@ -63,23 +126,44 @@ internal static class NewFileObservation
             Bits(a.OthersCanRead, a.OthersCanWrite, a.OthersCanExecute));
     }
 
+    // Listings can hide dot files. Drain every independent path probe before
+    // writing or reusing this session. Only the final target should be present.
+    internal static async Task<bool> CheckPaths(string prefix, string? target,
+        Func<string, CancellationToken, Task<bool>> exists, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        async Task<bool> Absent(string suffix) => !await exists(prefix + suffix, token).ConfigureAwait(false);
+        async Task<bool> Present(string path) => await exists(path, token).ConfigureAwait(false);
+        var checks = target == null
+            ? Task.WhenAll(Absent(".a"), Absent(".b"))
+            : Task.WhenAll(Present(target), Absent(".upload"), Absent(".original"), Absent(".a"), Absent(".b"));
+        var ok = await checks.ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        return Array.TrueForAll(ok, passed => passed);
+    }
+
+    internal static bool CheckPaths(SftpClient client, string prefix, string? target, CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(client.OperationTimeout);
+        try { return CheckPaths(prefix, target, client.ExistsAsync, deadline.Token).GetAwaiter().GetResult(); }
+        catch (OperationCanceledException e) when (!token.IsCancellationRequested && deadline.IsCancellationRequested)
+        {
+            throw new TimeoutException("서버의 파일 이름 확인 시간이 초과되었습니다.", e);
+        }
+    }
+
     internal static SftpCreate.Confirmation Observe(SftpClient reader, NewFileRequest.Entry entry,
         NewFileRequest.Permissions access, CancellationToken token = default)
     {
         var path = entry.Target;
         var prefix = path[..(path.LastIndexOf('/') + 1)] + ".dk-" + entry.Id.ToString("N");
-        bool Exists(string name)
-        {
-            token.ThrowIfCancellationRequested();
-            return reader.Exists(name);
-        }
         var name = SftpCreate.NameState.Unverified;
         bool Intact()
         {
-            name = SftpCreate.InspectName(reader, path, token);
-            return name == SftpCreate.NameState.Exact && Exists(path) &&
-                !Exists(prefix + ".upload") && !Exists(prefix + ".original") &&
-                !Exists(prefix + ".a") && !Exists(prefix + ".b");
+            name = SftpCreate.InspectName(reader, path, token, pipelineRecheck: true);
+            token.ThrowIfCancellationRequested();
+            return name == SftpCreate.NameState.Exact && CheckPaths(reader, prefix, path, token);
         }
         var result = SftpCreate.ConfirmNew(Intact,
             () =>

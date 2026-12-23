@@ -17,7 +17,7 @@ static class TransferChecks
     {
         foreach (string change in new[] { "modified", "replaced", "retire", "held" }) CheckDiskCache(change);
         foreach (int size in new[] { 65536, 65537 })
-        foreach (string mode in new[] { "stable", "retry", "changing", "cancel", "disconnect", "resize", "empty",
+        foreach (string mode in new[] { "view", "stable", "retry", "changing", "cancel", "disconnect", "resize", "empty",
             "parallel-cancel", "parallel-disconnect" })
             await Check(size, mode);
         await Check(0, "resize");
@@ -111,7 +111,7 @@ static class TransferChecks
         bool parallel = mode.StartsWith("parallel-");
         var peer = new byte[size == 65536 ? 65537 : 65536];
         peer[peer.Length / 2] = 93;
-        int requests = parallel || mode == "recovery" ? 6 : resized || mode is "retry" or "changing" or "disconnect" ? 4 : 2;
+        int requests = mode == "view" ? 1 : parallel || mode == "recovery" ? 6 : resized || mode is "retry" or "changing" or "disconnect" ? 4 : 2;
         var targets = new Dictionary<string, string>();
         int gets = 0;
         long sent = 0;
@@ -153,7 +153,7 @@ static class TransferChecks
             string stage = Area("stage"), reads = Area("reads");
             var profile = new Profile { Drive = "U:", User = "test", Host = "test.invalid" };
             string remote = $"dk{profile.Id:N}:/";
-            using var reader = new Reader(port, "test") { VerifyDownloads = true };
+            using var reader = new Reader(port, "test") { VerifyDownloads = mode != "view" };
             CancellationToken Token(string name) => name == "peer" ? timeout.Token : cancel.Token;
             var fs = new PcDrive.EditVolume(stage, Area("history"), new Receipts(temp.FullName, profile.Id),
                 _ => [new Entry("object", false, Volatile.Read(ref listed)), new Entry("peer", false, peer.Length)], (name, length, refresh) =>
@@ -163,6 +163,7 @@ static class TransferChecks
                     return new Downloaded(file, reader.FetchRemote(name, file, length, remote, port, "test", linked.Token));
                 }, profile)
             {
+                VerifyOnEdit = mode == "view",
                 FetchSmall = (name, length) => reader.FetchSmall(name, length, remote, port, "test", Token(name)),
                 ReportChanges = _ => { },
                 CacheLimit = 1 << 20
@@ -229,6 +230,8 @@ static class TransferChecks
                 {
                     if (status != 0) throw new IOException("verified open failed");
                     Verify(node, handle, current);
+                    if (mode == "view" && (fs.Open(@"\object", 0, 3, out _, out var writer, out _, out _) >= 0 || writer != null))
+                        throw new IOException("view accepted without independent evidence");
                 }
             }
 

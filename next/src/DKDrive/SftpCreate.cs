@@ -51,14 +51,17 @@ internal static class SftpCreate
     internal enum NameState { Unverified, Missing, Exact, Conflict }
 
     internal static NameState InspectNames(IEnumerable<string> names, string leaf,
-        CancellationToken cancellation = default)
+        CancellationToken cancellation = default, string? missingLeaf = null)
     {
         cancellation.ThrowIfCancellationRequested();
         bool found = false;
         foreach (var name in names)
         {
             cancellation.ThrowIfCancellationRequested();
-            if (!string.Equals(name.TrimEnd(' ', '.'), leaf, StringComparison.OrdinalIgnoreCase)) continue;
+            string windowsName = name.TrimEnd(' ', '.');
+            if (missingLeaf != null && string.Equals(windowsName, missingLeaf, StringComparison.OrdinalIgnoreCase))
+                return NameState.Conflict;
+            if (!string.Equals(windowsName, leaf, StringComparison.OrdinalIgnoreCase)) continue;
             if (found || name != leaf) return NameState.Conflict;
             found = true;
         }
@@ -74,7 +77,8 @@ internal static class SftpCreate
         CancellationToken cancellation = default) =>
         InspectName(client, target, cancellation) == (present ? NameState.Exact : NameState.Missing);
 
-    internal static NameState InspectName(SftpClient client, string target, CancellationToken cancellation)
+    internal static NameState InspectName(SftpClient client, string target, CancellationToken cancellation,
+        string? missingSibling = null, bool pipelineRecheck = false)
     {
         cancellation.ThrowIfCancellationRequested();
         if (!target.StartsWith('/') || !ValidFolder(target)) return NameState.Unverified;
@@ -82,35 +86,77 @@ internal static class SftpCreate
         string parent = slash == 0 ? "/" : target[..slash];
         string leaf = target[(slash + 1)..];
         if (!ValidName(leaf)) return NameState.Unverified;
+        string? missingLeaf = null;
+        if (missingSibling != null)
+        {
+            if (missingSibling.LastIndexOf('/') != slash ||
+                !missingSibling.StartsWith(target[..(slash + 1)], StringComparison.Ordinal)) return NameState.Unverified;
+            missingLeaf = missingSibling[(slash + 1)..];
+            if (!ValidName(missingLeaf)) return NameState.Unverified;
+        }
         bool PlainDirectory(string path)
         {
             cancellation.ThrowIfCancellationRequested();
             var entry = client.Get(path);
-            return entry.IsDirectory && !entry.IsSymbolicLink;
+            return entry.FullName == path && entry.IsDirectory && !entry.IsSymbolicLink;
+        }
+        bool Recheck(IEnumerable<string> paths)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            deadline.CancelAfter(client.OperationTimeout);
+            async Task<bool> Probe(string path, CancellationToken token)
+            {
+                var entry = await client.GetAsync(path, token).ConfigureAwait(false);
+                return entry.FullName == path && entry.IsDirectory && !entry.IsSymbolicLink;
+            }
+            try { return RecheckParents(paths, Probe, deadline.Token).GetAwaiter().GetResult(); }
+            catch (OperationCanceledException e) when (!cancellation.IsCancellationRequested && deadline.IsCancellationRequested)
+            {
+                throw new TimeoutException("서버 상위 폴더 재확인 시간이 초과되었습니다.", e);
+            }
         }
         var state = NameState.Unverified;
         bool stable = CheckDirectory(parent, PlainDirectory, () =>
         {
-            state = InspectNames(client.ListDirectory(parent).Select(file => file.Name), leaf, cancellation);
+            state = InspectNames(client.ListDirectory(parent).Select(file => file.Name), leaf, cancellation, missingLeaf);
             return true;
-        });
+        }, pipelineRecheck ? Recheck : null);
         return stable ? state : NameState.Unverified;
     }
 
     // Directory enumeration can outlive a change to the path that led to it.
-    internal static bool CheckDirectory(string parent, Func<string, bool> plainDirectory, Func<bool> inspect)
+    internal static bool CheckDirectory(string parent, Func<string, bool> plainDirectory, Func<bool> inspect,
+        Func<IEnumerable<string>, bool>? recheck = null)
     {
-        bool PlainParents()
+        // Never probe a child until its parent has passed the initial check.
+        var parts = parent.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        IEnumerable<string> Paths()
         {
             string path = "";
-            foreach (string part in parent.Split('/', StringSplitOptions.RemoveEmptyEntries))
+            foreach (var part in parts)
             {
                 path += "/" + part;
-                if (!plainDirectory(path)) return false;
+                yield return path;
             }
-            return true;
         }
-        return PlainParents() && inspect() && PlainParents();
+        return Paths().All(plainDirectory) && inspect() &&
+            (recheck == null ? Paths().All(plainDirectory) : recheck(Paths()));
+    }
+
+    // Only after the listing, overlap fresh metadata requests for the exact
+    // paths checked above. Drain the entire group before reusing this client.
+    internal static async Task<bool> RecheckParents(IEnumerable<string> paths,
+        Func<string, CancellationToken, Task<bool>> probe, CancellationToken token)
+    {
+        async Task<bool> Check(string path) => await probe(path, token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        foreach (var group in paths.Chunk(4))
+        {
+            var passed = await Task.WhenAll(group.Select(Check)).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (Array.Exists(passed, ok => !ok)) return false;
+        }
+        return true;
     }
 
     internal enum Confirmation { Unverified, Changed, Confirmed, NameConflict, TemporaryOnly, TemporaryAndTarget,
