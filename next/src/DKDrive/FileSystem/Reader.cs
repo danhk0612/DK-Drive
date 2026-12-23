@@ -335,9 +335,21 @@ sealed class Reader(int port) : IDisposable
                 pendingDelete = true;
                 digest = HashBody(input, expected, cancel, output);
                 if (output.Length != expected) throw new IOException("Incomplete file");
-                output.Flush(true);
                 cancel.ThrowIfCancellationRequested();
-                confirm?.Invoke(digest);
+                if (confirm != null && expected > 65536)
+                {
+                    // The first stream is complete. Only the flush touches output
+                    // while the independent second pass verifies the digest.
+                    var flush = Task.Run(() => output.Flush(true));
+                    try { confirm(digest); }
+                    finally { flush.GetAwaiter().GetResult(); }
+                }
+                else
+                {
+                    output.Flush(true);
+                    confirm?.Invoke(digest);
+                }
+                cancel.ThrowIfCancellationRequested();
                 SetTemporary(output, false);
                 pendingDelete = false;
             }

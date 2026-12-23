@@ -14,19 +14,35 @@ public class NewRequestTests
             pending.Add(path, reply);
             return reply.Task;
         }
-        var result = NewFileObservation.ScratchAbsent("/p", Exists, default);
-        Assert.Equal(4, pending.Count);
+        var result = NewFileObservation.CheckPaths("/p", "/target", Exists, default);
+        Assert.Equal(5, pending.Count);
+        pending["/target"].SetResult(true);
         pending["/p.upload"].SetResult(false);
         pending["/p.b"].SetResult(true);
         pending["/p.a"].SetResult(false);
         Assert.False(result.IsCompleted);
         pending["/p.original"].SetResult(false);
         Assert.False(await result);
-        Assert.True(await NewFileObservation.ScratchAbsent("/p", (_, _) => Task.FromResult(false), default));
-        await Assert.ThrowsAsync<IOException>(() => NewFileObservation.ScratchAbsent("/p",
+        Assert.False(await NewFileObservation.CheckPaths("/p", "/target", (_, _) => Task.FromResult(false), default));
+        Assert.True(await NewFileObservation.CheckPaths("/p", "/target", (name, _) => Task.FromResult(name == "/target"), default));
+        await Assert.ThrowsAsync<IOException>(() => NewFileObservation.CheckPaths("/p", "/target",
             (name, _) => name == "/p.a" ? throw new IOException() : Task.FromResult(false), default));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            NewFileObservation.ScratchAbsent("/p", Exists, new CancellationToken(true)));
+            NewFileObservation.CheckPaths("/p", "/target", Exists, new CancellationToken(true)));
+    }
+
+    [Fact]
+    public async Task ProbeNamesMustBothBeFreeBeforeCreation()
+    {
+        var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var result = NewFileObservation.CheckPaths("/p", null,
+            (name, _) => name == "/p.a" ? throw new IOException() : pending.Task, default);
+        Assert.False(result.IsCompleted);
+        pending.SetResult(false);
+        await Assert.ThrowsAsync<IOException>(() => result);
+        foreach (var occupied in new[] { "/p.a", "/p.b", "" })
+            Assert.Equal(occupied == "", await NewFileObservation.CheckPaths("/p", null,
+                (name, _) => Task.FromResult(name == occupied), default));
     }
 
     [Fact]

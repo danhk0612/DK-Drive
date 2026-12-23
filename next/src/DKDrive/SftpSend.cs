@@ -146,7 +146,7 @@ internal static class SftpSend
             input.ReadExactly(bytes);
             return bytes.SequenceEqual(expected) && input.ReadByte() < 0;
         }
-        if (client.Exists(first) || client.Exists(second)) return false;
+        if (!NewFileObservation.CheckPaths(client, scratch, null, token)) return false;
         token.ThrowIfCancellationRequested();
         using (var a = client.Open(first, FileMode.CreateNew, FileAccess.Write)) a.Write(one);
         using (var b = client.Open(second, FileMode.CreateNew, FileAccess.Write)) b.Write(two);

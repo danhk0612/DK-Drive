@@ -103,6 +103,7 @@ Host,4,MountTests.WorkComparisonDoesNotTrustUnreadableHistory
 Host,2,MountTests.WorkComparisonTracksVerifiedPathAcrossRestart
 Host,1,NewRequestTests.BatchSeparatesSessionsAndExpiresAtFileLimit
 Host,1,NewRequestTests.ConcurrentScratchChecksRequireEveryAbsence
+Host,1,NewRequestTests.ProbeNamesMustBothBeFreeBeforeCreation
 Host,1,NewRequestTests.UploadListingChecksBothNames
 Host,10,NewRequestTests.FinishRequiresCurrentProof
 Host,2,NewRequestTests.NewUploadRetainsSelectedVersion
